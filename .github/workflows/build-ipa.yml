@@ -1,0 +1,39 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build app
+        run: >-
+          xcodebuild -project BandNav.xcodeproj -scheme BandNav -configuration Release
+          -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+          CODE_SIGNING_REQUIRED=NO build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/BandNav.app Payload/
+          zip -r BandNav.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BandNav-ipa
+          path: BandNav.ipa
+          if-no-files-found: error
