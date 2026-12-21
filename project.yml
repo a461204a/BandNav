@@ -1,0 +1,41 @@
+name: BandNav
+options:
+  bundleIdPrefix: com.dadi
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  SWIFT_VERSION: "5.9"
+  IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+  TARGETED_DEVICE_FAMILY: "1"
+targets:
+  BandNav:
+    type: application
+    platform: iOS
+    sources:
+      - path: BandNav
+    info:
+      path: BandNav/Info.plist
+      properties:
+        CFBundleDisplayName: 手環導航
+        UILaunchScreen: {}
+        NSLocationWhenInUseUsageDescription: 手環導航需要在使用期間取得位置，以規劃並追蹤步行路線。
+        UIBackgroundModes:
+          - location
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: com.dadi.bandnav
+      PRODUCT_NAME: BandNav
+      SWIFT_VERSION: "5.9"
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+      TARGETED_DEVICE_FAMILY: "1"
+      CODE_SIGN_STYLE: Automatic
+
+schemes:
+  BandNav:
+    build:
+      targets:
+        BandNav: all
+    run:
+      config: Debug
+    archive:
+      config: Release
