@@ -20,8 +20,10 @@ targets:
         CFBundleDisplayName: 手環導航
         UILaunchScreen: {}
         NSLocationWhenInUseUsageDescription: 手環導航需要在使用期間取得位置，以規劃並追蹤步行路線。
+        NSLocationAlwaysAndWhenInUseUsageDescription: 手環導航需要在鎖屏與背景期間持續追蹤步行位置，以便準時發送轉彎提醒。
         UIBackgroundModes:
           - location
+          - audio
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.dadi.bandnav
       PRODUCT_NAME: BandNav
