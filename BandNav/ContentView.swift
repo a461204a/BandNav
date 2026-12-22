@@ -233,7 +233,7 @@ struct NavigationTab: View {
 }
 
 struct SettingsTab: View {
-    @AppStorage("includeRoadName") private var includeRoadName = false
+    @AppStorage("includeRoadName") private var includeRoadName = true
     @AppStorage("voiceAnnouncements") private var voiceAnnouncements = false
     @AppStorage("remind100") private var remind100 = true
     @AppStorage("remind50") private var remind50 = true
@@ -252,7 +252,7 @@ struct SettingsTab: View {
                     Toggle("轉彎時（12 公尺內）", isOn: $remindTurn)
                 }
                 Section {
-                    Text("第一版以「方向＋距離」短字為主，路名預設關閉以免手環截斷。確認手環顯示長度正常後再依需要開啟。")
+                    Text("已實測小米手環 11 可完整顯示多行路名，故預設開啟；標題會加上方向符號（如 → 右轉 50m）。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -276,12 +276,12 @@ struct DebugTab: View {
 
                     HStack {
                         debugButton("5秒後單則") {
-                            NotificationManager.shared.schedule(title: "右轉 50m", body: "", after: 5, label: "debug-single")
-                            DebugLog.shared.add("已排程測試：5秒後單則（右轉 50m）")
+                            NotificationManager.shared.schedule(title: "→ 右轉 50m", body: "", after: 5, label: "debug-single")
+                            DebugLog.shared.add("已排程測試：5秒後單則（→ 右轉 50m）")
                         }
                         debugButton("5秒後長字") {
                             NotificationManager.shared.schedule(
-                                title: "右轉 50m",
+                                title: "→ 右轉 50m",
                                 body: "前方中山北路三段，請於路口右轉並繼續直行",
                                 after: 5,
                                 label: "debug-long"
@@ -292,13 +292,13 @@ struct DebugTab: View {
 
                     HStack {
                         debugButton("連發2則 (5s/12s)") {
-                            NotificationManager.shared.schedule(title: "右轉 50m", body: "第 1 則測試", after: 5, label: "debug-pair-1")
-                            NotificationManager.shared.schedule(title: "現在右轉", body: "第 2 則測試", after: 12, label: "debug-pair-2")
+                            NotificationManager.shared.schedule(title: "→ 右轉 50m", body: "第 1 則測試", after: 5, label: "debug-pair-1")
+                            NotificationManager.shared.schedule(title: "→ 現在右轉", body: "第 2 則測試", after: 12, label: "debug-pair-2")
                             DebugLog.shared.add("已排程測試：連發2則（5秒／12秒）")
                         }
                         debugButton("極短間隔 (5s/8s)") {
-                            NotificationManager.shared.schedule(title: "左轉 50m", body: "極短第 1 則", after: 5, label: "debug-burst-1")
-                            NotificationManager.shared.schedule(title: "現在左轉", body: "極短第 2 則", after: 8, label: "debug-burst-2")
+                            NotificationManager.shared.schedule(title: "← 左轉 50m", body: "極短第 1 則", after: 5, label: "debug-burst-1")
+                            NotificationManager.shared.schedule(title: "← 現在左轉", body: "極短第 2 則", after: 8, label: "debug-burst-2")
                             DebugLog.shared.add("已排程測試：極短間隔2則（5秒／8秒）")
                         }
                     }

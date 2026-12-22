@@ -311,7 +311,7 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
                 let isTurn = item.tag == "turn"
                 let meters = Int(max(0, distance).rounded())
                 let title = notificationTitle(for: next, isTurn: isTurn, meters: meters)
-                let bodyOn = settings.bool(forKey: "includeRoadName")
+                let bodyOn = settings.object(forKey: "includeRoadName") == nil || settings.bool(forKey: "includeRoadName")
                 let body = bodyOn ? next.instruction : ""
 
                 NotificationManager.shared.sendNow(title: title, body: body)
@@ -326,18 +326,31 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         }
     }
 
+    private func directionSymbol(for direction: String) -> String {
+        switch direction {
+        case "左轉", "靠左": return "← "
+        case "右轉", "靠右": return "→ "
+        case "微左轉": return "↖ "
+        case "微右轉": return "↗ "
+        case "迴轉": return "↩ "
+        case "直行", "前方": return "↑ "
+        default: return ""
+        }
+    }
+
     private func notificationTitle(for maneuver: Maneuver, isTurn: Bool, meters: Int) -> String {
+        let prefix = directionSymbol(for: maneuver.direction)
         if isTurn {
             switch maneuver.direction {
             case "到達":
                 return "即將到達"
             case "前方":
-                return "前方轉彎"
+                return "\(prefix)前方轉彎"
             default:
-                return "現在\(maneuver.direction)"
+                return "\(prefix)現在\(maneuver.direction)"
             }
         }
-        return "\(maneuver.direction) \(meters)m"
+        return "\(prefix)\(maneuver.direction) \(meters)m"
     }
 
     private func markerKey(for maneuver: Maneuver, tag: String) -> String {
