@@ -143,18 +143,38 @@ export default {
     this.setViewMode(nextMode, true);
   },
 
-  cleanupMapFiles() {
+  cleanupMapFiles(keepUri) {
     const fileApi = this.fileApi;
     if (!fileApi || typeof fileApi.delete !== "function") return;
-    const paths = [
+    const legacyPaths = [
       "internal://files/map_0.jpg",
       "internal://files/map_1.jpg",
       "internal://files/map_0.png",
       "internal://files/map_1.png"
     ];
-    for (let i = 0; i < paths.length; i++) {
+    for (let i = 0; i < legacyPaths.length; i++) {
+      if (legacyPaths[i] !== keepUri) {
+        try {
+          fileApi.delete({ uri: legacyPaths[i] });
+        } catch (e) {}
+      }
+    }
+    if (typeof fileApi.list === "function") {
       try {
-        fileApi.delete({ uri: paths[i] });
+        fileApi.list({
+          uri: "internal://files/",
+          success(res) {
+            const list = res && res.fileList ? res.fileList : [];
+            for (let i = 0; i < list.length; i++) {
+              const u = list[i] && list[i].uri ? list[i].uri : "";
+              if (u && u !== keepUri && (u.indexOf("/m_") !== -1 || u.indexOf("/map_") !== -1)) {
+                try {
+                  fileApi.delete({ uri: u });
+                } catch (e) {}
+              }
+            }
+          }
+        });
       } catch (e) {}
     }
   },
@@ -194,66 +214,58 @@ export default {
       }
     }
 
-    const nextSlot = state.mapSlot === 0 ? 1 : 0;
+    const nextSlot = state.mapSlot + 1;
     const ext = rx.ext === "png" ? "png" : "jpg";
-    const targetUri = "internal://files/map_" + nextSlot + "." + ext;
+    // 每次使用唯一檔名，徹底繞過 Vela <image> 依路徑快取舊圖的問題
+    const targetUri = "internal://files/m_" + (Date.now() % 1000000) + "_" + nextSlot + "." + ext;
+    const prevUri = state.mapSrc || "";
+    const self = this;
 
-    const doWrite = () => {
-      try {
-        fileApi.writeArrayBuffer({
-          uri: targetUri,
-          buffer: merged,
-          append: false,
-          success() {
-            state.mapSlot = nextSlot;
-            state.mapSrc = targetUri;
-            state.mapFrameCount += 1;
-            state.mapStatus = "已更新 #" + rx.id;
-            state.lastEvent = "地圖 #" + rx.id + " (" + totalLen + "B)";
-            notifyListeners(state);
-            sendReply(conn, {
-              type: "map_done",
-              id: rx.id,
-              ok: true,
-              slot: nextSlot,
-              bytes: totalLen,
-              mode: state.viewMode
-            }, state);
-          },
-          fail(data, code) {
-            state.mapStatus = "寫圖失敗(" + code + ")";
-            state.lastEvent = "寫圖失敗:" + code;
-            notifyListeners(state);
-            sendReply(conn, { type: "map_done", id: rx.id, ok: false, code: code || 300 }, state);
+    try {
+      fileApi.writeArrayBuffer({
+        uri: targetUri,
+        buffer: merged,
+        append: false,
+        success() {
+          state.mapSlot = nextSlot;
+          state.mapSrc = targetUri;
+          state.mapFrameCount += 1;
+          state.mapStatus = "已更新 #" + rx.id;
+          state.lastEvent = "地圖 #" + rx.id + " (" + totalLen + "B)";
+          notifyListeners(state);
+
+          // 延遲清理前一張圖，確保新圖完成解碼且不累積空間
+          if (prevUri && prevUri !== targetUri && typeof fileApi.delete === "function") {
+            setTimeout(() => {
+              try {
+                fileApi.delete({ uri: prevUri });
+              } catch (e) {}
+            }, 350);
+          } else if (nextSlot === 1) {
+            self.cleanupMapFiles(targetUri);
           }
-        });
-      } catch (e) {
-        state.mapStatus = "寫圖異常";
-        state.lastEvent = "寫圖異常";
-        notifyListeners(state);
-        sendReply(conn, { type: "map_done", id: rx.id, ok: false, code: -3 }, state);
-      }
-    };
 
-    if (typeof fileApi.delete === "function") {
-      let written = false;
-      const runOnce = () => {
-        if (written) return;
-        written = true;
-        doWrite();
-      };
-      try {
-        fileApi.delete({
-          uri: targetUri,
-          success: runOnce,
-          fail: runOnce,
-          complete: runOnce
-        });
-      } catch (e) {
-        runOnce();
-      }
-    } else {
-      doWrite();
+          sendReply(conn, {
+            type: "map_done",
+            id: rx.id,
+            ok: true,
+            slot: nextSlot,
+            bytes: totalLen,
+            mode: state.viewMode
+          }, state);
+        },
+        fail(data, code) {
+          state.mapStatus = "寫圖失敗(" + code + ")";
+          state.lastEvent = "寫圖失敗:" + code;
+          notifyListeners(state);
+          sendReply(conn, { type: "map_done", id: rx.id, ok: false, code: code || 300 }, state);
+        }
+      });
+    } catch (e) {
+      state.mapStatus = "寫圖異常";
+      state.lastEvent = "寫圖異常";
+      notifyListeners(state);
+      sendReply(conn, { type: "map_done", id: rx.id, ok: false, code: -3 }, state);
     }
   },
 
