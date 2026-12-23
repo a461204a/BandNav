@@ -17,9 +17,13 @@ struct RootView: View {
 struct NavigationTab: View {
     @StateObject private var model = NavigationModel()
     @ObservedObject private var ble = MiBandBLEClient.shared
+    @ObservedObject private var favorites = FavoritePlacesStore.shared
     @AppStorage("deliveryMode") private var deliveryModeRaw = NavigationDeliveryMode.bandDirect.rawValue
     @State private var query = ""
     @State private var selectedQuery = ""
+    @State private var showingAddFavorite = false
+    @State private var favoriteLabelInput = ""
+    @State private var favoriteSymbol = "mappin.circle.fill"
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -41,8 +45,64 @@ struct NavigationTab: View {
             } message: {
                 Text(model.message ?? "")
             }
+            .sheet(isPresented: $showingAddFavorite) {
+                addFavoriteSheet
+                    .presentationDetents([.medium])
+            }
         }
         .onAppear { model.requestLocationPermission() }
+    }
+
+    private var addFavoriteSheet: some View {
+        NavigationStack {
+            Form {
+                Section("快速標籤") {
+                    HStack(spacing: 10) {
+                        presetChip(title: "家", symbol: "house.fill")
+                        presetChip(title: "公司", symbol: "briefcase.fill")
+                        presetChip(title: "常用", symbol: "mappin.circle.fill")
+                    }
+                    .padding(.vertical, 4)
+                }
+                Section("顯示名稱") {
+                    TextField("例如：家、公司、健身房", text: $favoriteLabelInput)
+                }
+                if let dest = model.destination {
+                    Section("地點") {
+                        Text(dest.name ?? "已選地點")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("加入常用地點")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showingAddFavorite = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("儲存") {
+                        if let dest = model.destination {
+                            favorites.add(label: favoriteLabelInput, mapItem: dest, symbol: favoriteSymbol)
+                        }
+                        showingAddFavorite = false
+                    }
+                    .disabled(model.destination == nil)
+                }
+            }
+        }
+    }
+
+    private func presetChip(title: String, symbol: String) -> some View {
+        Button {
+            favoriteLabelInput = title
+            favoriteSymbol = symbol
+        } label: {
+            Label(title, systemImage: symbol)
+                .font(.subheadline)
+        }
+        .buttonStyle(.bordered)
+        .tint(favoriteSymbol == symbol && favoriteLabelInput == title ? .blue : .secondary)
     }
 
     private var planningView: some View {
@@ -82,6 +142,39 @@ struct NavigationTab: View {
                     }
                 }
 
+                if !favorites.places.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("常用地點（長按可刪除）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(favorites.places) { place in
+                                    Button {
+                                        selectedQuery = place.label
+                                        query = place.label
+                                        searchFocused = false
+                                        model.selectFavorite(place)
+                                    } label: {
+                                        Label(place.label, systemImage: place.symbol)
+                                            .font(.subheadline.weight(.medium))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                            .background(.blue.opacity(0.12), in: Capsule())
+                                    }
+                                    .contextMenu {
+                                        Button(role: .destructive) {
+                                            favorites.remove(id: place.id)
+                                        } label: {
+                                            Label("刪除「\(place.label)」", systemImage: "trash")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if !query.isEmpty && model.destination == nil {
                     ForEach(Array(model.search.results.enumerated()), id: \.offset) { item in
                         let result = item.element
@@ -106,8 +199,22 @@ struct NavigationTab: View {
                 }
 
                 if let destination = model.destination {
-                    Label(destination.name ?? "目的地", systemImage: "mappin.and.ellipse")
-                        .font(.headline)
+                    HStack {
+                        Label(destination.name ?? "目的地", systemImage: "mappin.and.ellipse")
+                            .font(.headline)
+                        Spacer()
+                        let saved = favorites.isSaved(coordinate: destination.placemark.coordinate)
+                        Button {
+                            favoriteLabelInput = destination.name ?? ""
+                            favoriteSymbol = "mappin.circle.fill"
+                            showingAddFavorite = true
+                        } label: {
+                            Label(saved ? "已收藏" : "加入常用", systemImage: saved ? "star.fill" : "star")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(saved ? .orange : .blue)
+                    }
                 }
 
                 if let route = model.route {

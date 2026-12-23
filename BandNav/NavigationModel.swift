@@ -238,6 +238,12 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         }
     }
 
+    func selectFavorite(_ place: FavoritePlace) {
+        message = nil
+        destination = place.toMapItem()
+        planRoute()
+    }
+
     func planRoute() {
         guard let currentLocation, let destination else {
             message = "請先允許定位並選擇目的地"
