@@ -148,11 +148,12 @@ export default {
   onMapError() {
     const state = this.getSharedState();
     if (state) {
-      state.mapStatus = "圖片解碼失敗";
-      state.lastEvent = "圖片解碼失敗";
+      state.mapStatus = "圖片載入失敗";
+      state.lastEvent = "圖片載入失敗";
       setIfChanged(this, "mapStatus", state.mapStatus);
       setIfChanged(this, "lastEvent", state.lastEvent);
     }
+    setIfChanged(this, "hasMapImage", false);
   },
 
   getSharedState() {

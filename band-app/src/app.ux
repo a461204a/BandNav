@@ -219,7 +219,6 @@ export default {
     // 每次使用唯一檔名，徹底繞過 Vela <image> 依路徑快取舊圖的問題
     const targetUri = "internal://files/m_" + (Date.now() % 1000000) + "_" + nextSlot + "." + ext;
     const prevUri = state.mapSrc || "";
-    const self = this;
 
     try {
       fileApi.writeArrayBuffer({
@@ -234,15 +233,13 @@ export default {
           state.lastEvent = "地圖 #" + rx.id + " (" + totalLen + "B)";
           notifyListeners(state);
 
-          // 延遲清理前一張圖，確保新圖完成解碼且不累積空間
+          // 僅延遲刪除前一張已替換的舊圖，絕不掃描刪除剛寫入的新圖
           if (prevUri && prevUri !== targetUri && typeof fileApi.delete === "function") {
             setTimeout(() => {
               try {
                 fileApi.delete({ uri: prevUri });
               } catch (e) {}
-            }, 350);
-          } else if (nextSlot === 1) {
-            self.cleanupMapFiles(targetUri);
+            }, 400);
           }
 
           sendReply(conn, {
@@ -344,6 +341,7 @@ export default {
 
     try {
       this.fileApi = require("@system.file");
+      this.cleanupMapFiles("");
     } catch (e) {
       this.fileApi = null;
     }
