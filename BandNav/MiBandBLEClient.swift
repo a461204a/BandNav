@@ -339,7 +339,7 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         isSendingMapImage = false
     }
 
-    /// 將 JPEG／PNG 地圖分塊推送至手環（每塊 ≤ 900B 原始資料 / ~1,200 字元 Base64，逐塊等候手環回執避免溢位）
+    /// 將 JPEG／PNG 地圖分塊推送至手環（每塊 ≤ 900B 原始資料 / ~1,200 字元 Base64；優先採用逐塊 ACK 流控，若未收到回執則自動降級為等速串流保底）
     func sendMapImage(_ imageData: Data, ext: String = "jpg", autoSwitchToMap: Bool = false) {
         guard state == .authenticated, !imageData.isEmpty else { return }
 
@@ -369,11 +369,6 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
                 }
             }
 
-            self.sendEncryptedCommand(
-                MiBandProtocol.encodeRpkSyncStatus(app, connected: true),
-                label: "20/7 地圖通道同步"
-            )
-
             let startObj: [String: Any] = [
                 "type": "map_start",
                 "id": frameId,
@@ -395,17 +390,18 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
                 MiBandProtocol.encodeRpkMessage(app, payload: startJson),
                 label: "20/8 地圖開始 #\(frameId) (\(chunks.count) 塊)"
             )
-            let startOk = await self.waitForMapAck(frameId: frameId, expectedIdx: -1, timeoutSeconds: 2.5)
-            guard startOk, !Task.isCancelled, self.state == .authenticated else {
-                if !Task.isCancelled {
-                    self.lastMapTransferStatus = "地圖 #\(frameId) 開始逾時（請確認手環端已更新至 v0.3.0）"
-                    self.log("✗ \(self.lastMapTransferStatus)")
-                }
-                return
+            var useAckMode = await self.waitForMapAck(frameId: frameId, expectedIdx: -1, timeoutSeconds: 1.2)
+            guard !Task.isCancelled, self.state == .authenticated else { return }
+
+            if !useAckMode {
+                self.log("地圖 #\(frameId) 未收到開始回執，改採等速分段串流（\(chunks.count) 塊）")
             }
 
             for (idx, b64) in chunks.enumerated() {
                 guard !Task.isCancelled, self.state == .authenticated else { return }
+                await self.waitForWriteQueueDrain()
+                guard !Task.isCancelled, self.state == .authenticated else { return }
+
                 let chunkObj: [String: Any] = [
                     "type": "map_chunk",
                     "id": frameId,
@@ -422,21 +418,37 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
                 )
 
                 let isLast = idx == chunks.count - 1
-                let expectedIdx = isLast ? Int.max : idx
-                let timeout = isLast ? 4.0 : 2.5
-                let ok = await self.waitForMapAck(frameId: frameId, expectedIdx: expectedIdx, timeoutSeconds: timeout)
-                guard ok, !Task.isCancelled, self.state == .authenticated else {
-                    if !Task.isCancelled {
-                        self.lastMapTransferStatus = "地圖 #\(frameId) 第 \(idx + 1)/\(chunks.count) 塊失敗或逾時"
-                        self.log("✗ \(self.lastMapTransferStatus)")
+                if useAckMode {
+                    let expectedIdx = isLast ? Int.max : idx
+                    let timeout = isLast ? 3.0 : 1.5
+                    let ok = await self.waitForMapAck(frameId: frameId, expectedIdx: expectedIdx, timeoutSeconds: timeout)
+                    guard !Task.isCancelled, self.state == .authenticated else { return }
+                    if !ok {
+                        if isLast {
+                            self.log("地圖 #\(frameId) 末塊寫檔回執逾時（圖片可能已完成寫入）")
+                        } else {
+                            useAckMode = false
+                            self.log("地圖 #\(frameId) 第 \(idx + 1) 塊回執逾時，續改等速串流")
+                        }
                     }
-                    return
+                } else {
+                    let delayNs: UInt64 = isLast ? 350_000_000 : 180_000_000
+                    try? await Task.sleep(nanoseconds: delayNs)
                 }
             }
 
             let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
-            self.lastMapTransferStatus = "地圖 #\(frameId) 已顯示（\(imageData.count)B · \(elapsedMs)ms）"
+            let modeLabel = useAckMode ? "ACK" : "串流"
+            self.lastMapTransferStatus = "地圖 #\(frameId) 已送達（\(modeLabel) · \(imageData.count)B · \(elapsedMs)ms）"
             self.log("✓ \(self.lastMapTransferStatus)")
+        }
+    }
+
+    private func waitForWriteQueueDrain() async {
+        var rounds = 0
+        while !writeQueue.isEmpty && rounds < 20 && !Task.isCancelled {
+            rounds += 1
+            try? await Task.sleep(nanoseconds: 25_000_000)
         }
     }
 
@@ -791,7 +803,8 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
                 sendEncryptedCommand(MiBandProtocol.encodeRpkSyncStatus(app, connected: true), label: "20/7 回覆已連線")
             }
 
-        case (MiBandProtocol.cmdRpk, MiBandProtocol.rpkSubtypeWearMessage):
+        case (MiBandProtocol.cmdRpk, MiBandProtocol.rpkSubtypeMessage),
+             (MiBandProtocol.cmdRpk, MiBandProtocol.rpkSubtypeWearMessage):
             if let rpk = cmd.rpkBytes {
                 let (app, payload) = MiBandProtocol.decodeRpkMessage(rpk)
                 handleWearMessage(payload, packageName: app?.packageName ?? "rpk")

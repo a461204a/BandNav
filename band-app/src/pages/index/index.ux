@@ -28,7 +28,7 @@
 
       <div class="map-placeholder" if="{{ !hasMapImage }}">
         <text class="placeholder-title">地圖載入中</text>
-        <text class="placeholder-sub">等待 iPhone 推送街景</text>
+        <text class="placeholder-sub">{{ mapStatus }}</text>
         <text class="placeholder-sub">點擊切回大箭頭</text>
       </div>
 
@@ -78,6 +78,7 @@ export default {
     mapSrc: "",
     hasMapImage: false,
     mapFrameCount: 0,
+    mapStatus: "等待 iPhone 推送街景",
     topBadgeText: "街道地圖",
     cardHeadline: "等待導航",
     cardSubline: "",
@@ -145,7 +146,9 @@ export default {
   onMapError() {
     const state = this.getSharedState();
     if (state) {
+      state.mapStatus = "圖片解碼失敗";
       state.lastEvent = "圖片解碼失敗";
+      setIfChanged(this, "mapStatus", state.mapStatus);
       setIfChanged(this, "lastEvent", state.lastEvent);
     }
   },
@@ -182,6 +185,7 @@ export default {
     setIfChanged(this, "mapSrc", mapSrc);
     setIfChanged(this, "hasMapImage", mapSrc.length > 0);
     setIfChanged(this, "mapFrameCount", state.mapFrameCount || 0);
+    setIfChanged(this, "mapStatus", state.mapStatus || "等待 iPhone 推送街景");
 
     setIfChanged(this, "topBadgeText", sum.length > 0 ? sum : "街道地圖");
     if (hasDist) {
@@ -311,8 +315,8 @@ export default {
   justify-content: center;
   align-items: center;
   width: 212px;
-  height: 340px;
-  top: 20px;
+  height: 260px;
+  top: 66px;
   left: 0px;
 }
 
@@ -332,15 +336,17 @@ export default {
 }
 
 .top-pill-wrap {
+  flex-direction: row;
   width: 212px;
-  top: 22px;
+  height: 36px;
+  top: 20px;
   left: 0px;
   justify-content: center;
   align-items: center;
 }
 
 .top-pill {
-  background-color: rgba(10, 16, 28, 0.82);
+  background-color: rgba(10, 16, 28, 0.84);
   border-radius: 14px;
   padding-left: 12px;
   padding-right: 12px;
@@ -349,7 +355,7 @@ export default {
 }
 
 .top-pill-text {
-  font-size: 18px;
+  font-size: 17px;
   font-weight: bold;
   color: #e2f1ff;
   text-align: center;
@@ -359,7 +365,8 @@ export default {
   flex-direction: column;
   align-items: center;
   width: 196px;
-  top: 58px;
+  height: 46px;
+  top: 60px;
   left: 8px;
   background-color: rgba(0, 0, 0, 0.72);
   border-radius: 10px;
@@ -384,8 +391,8 @@ export default {
   border-radius: 26px;
   border-width: 2px;
   border-color: #294161;
-  padding-left: 10px;
-  padding-right: 10px;
+  padding-left: 8px;
+  padding-right: 8px;
   padding-top: 8px;
   padding-bottom: 8px;
 }
@@ -424,7 +431,7 @@ export default {
 }
 
 .card-road {
-  font-size: 19px;
+  font-size: 18px;
   color: #8ce4ff;
   text-align: center;
   width: 100%;

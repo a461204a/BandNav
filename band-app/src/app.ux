@@ -67,6 +67,7 @@ function createNavState() {
     mapSrc: "",
     mapSlot: 0,
     mapFrameCount: 0,
+    mapStatus: "等待 iPhone 推送街景",
     seq: 0,
     inboundCount: 0,
     readyState: "檢查中",
@@ -93,10 +94,20 @@ function applyKeepScreenOn(brightness, enabled) {
   } catch (e) {}
 }
 
-function sendJson(conn, obj) {
-  if (!conn) return;
+// Xiaomi Vela interconnect.send 規範：data 必須為純 Object（不可傳 String）
+function sendReply(conn, obj, state) {
+  if (!conn || typeof conn.send !== "function") return;
   try {
-    conn.send({ data: JSON.stringify(obj) });
+    conn.send({
+      data: obj,
+      fail(err, code) {
+        if (state) {
+          const c = code !== undefined ? code : (err && err.code !== undefined ? err.code : "?");
+          state.lastEvent = "回傳失敗:" + c;
+          notifyListeners(state);
+        }
+      }
+    });
   } catch (e) {}
 }
 
@@ -122,7 +133,7 @@ export default {
     state.lastEvent = nextMode === "map" ? "切換地圖模式" : "切換大箭頭模式";
     notifyListeners(state);
     if (notifyPhone) {
-      sendJson(this.connect, { type: "view", mode: nextMode });
+      sendReply(this.connect, { type: "view", mode: nextMode }, state);
     }
   },
 
@@ -155,18 +166,20 @@ export default {
     if (!state || !rx) return;
 
     if (!fileApi || typeof fileApi.writeArrayBuffer !== "function") {
+      state.mapStatus = "手環不支援檔案寫入";
       state.lastEvent = "缺少 file 模組";
       notifyListeners(state);
-      sendJson(conn, { type: "map_done", id: rx.id, ok: false, code: -1 });
+      sendReply(conn, { type: "map_done", id: rx.id, ok: false, code: -1 }, state);
       return;
     }
 
     let totalLen = 0;
     for (let i = 0; i < rx.total; i++) {
       if (!rx.chunks[i]) {
+        state.mapStatus = "地圖缺塊 #" + i;
         state.lastEvent = "缺塊 #" + i;
         notifyListeners(state);
-        sendJson(conn, { type: "map_done", id: rx.id, ok: false, code: -2 });
+        sendReply(conn, { type: "map_done", id: rx.id, ok: false, code: -2 }, state);
         return;
       }
       totalLen += rx.chunks[i].length;
@@ -175,8 +188,10 @@ export default {
     const merged = new Uint8Array(totalLen);
     let offset = 0;
     for (let i = 0; i < rx.total; i++) {
-      merged.set(rx.chunks[i], offset);
-      offset += rx.chunks[i].length;
+      const part = rx.chunks[i];
+      for (let j = 0; j < part.length; j++) {
+        merged[offset++] = part[j];
+      }
     }
 
     const nextSlot = state.mapSlot === 0 ? 1 : 0;
@@ -193,40 +208,49 @@ export default {
             state.mapSlot = nextSlot;
             state.mapSrc = targetUri;
             state.mapFrameCount += 1;
+            state.mapStatus = "已更新 #" + rx.id;
             state.lastEvent = "地圖 #" + rx.id + " (" + totalLen + "B)";
             notifyListeners(state);
-            sendJson(conn, {
+            sendReply(conn, {
               type: "map_done",
               id: rx.id,
               ok: true,
               slot: nextSlot,
               bytes: totalLen,
               mode: state.viewMode
-            });
+            }, state);
           },
           fail(data, code) {
+            state.mapStatus = "寫圖失敗(" + code + ")";
             state.lastEvent = "寫圖失敗:" + code;
             notifyListeners(state);
-            sendJson(conn, { type: "map_done", id: rx.id, ok: false, code: code || 300 });
+            sendReply(conn, { type: "map_done", id: rx.id, ok: false, code: code || 300 }, state);
           }
         });
       } catch (e) {
+        state.mapStatus = "寫圖異常";
         state.lastEvent = "寫圖異常";
         notifyListeners(state);
-        sendJson(conn, { type: "map_done", id: rx.id, ok: false, code: -3 });
+        sendReply(conn, { type: "map_done", id: rx.id, ok: false, code: -3 }, state);
       }
     };
 
     if (typeof fileApi.delete === "function") {
+      let written = false;
+      const runOnce = () => {
+        if (written) return;
+        written = true;
+        doWrite();
+      };
       try {
         fileApi.delete({
           uri: targetUri,
-          complete() {
-            doWrite();
-          }
+          success: runOnce,
+          fail: runOnce,
+          complete: runOnce
         });
       } catch (e) {
-        doWrite();
+        runOnce();
       }
     } else {
       doWrite();
@@ -243,9 +267,10 @@ export default {
       const ext = msg.ext === "png" ? "png" : "jpg";
 
       if (total <= 0 || total > 64) {
+        state.mapStatus = "分塊數無效:" + total;
         state.lastEvent = "地圖分塊數無效:" + total;
         notifyListeners(state);
-        sendJson(conn, { type: "map_ack", id: id, idx: -1, ok: false });
+        sendReply(conn, { type: "map_ack", id: id, idx: -1, ok: false }, state);
         return;
       }
 
@@ -260,9 +285,10 @@ export default {
       if (msg.autoView === true && state.viewMode !== "map") {
         state.viewMode = "map";
       }
+      state.mapStatus = "接收街景 0/" + total;
       state.lastEvent = "收圖 #" + id + " (0/" + total + ")";
       notifyListeners(state);
-      sendJson(conn, { type: "map_ack", id: id, idx: -1, ok: true, mode: state.viewMode });
+      sendReply(conn, { type: "map_ack", id: id, idx: -1, ok: true, mode: state.viewMode }, state);
       return;
     }
 
@@ -271,7 +297,7 @@ export default {
       const id = typeof msg.id === "number" ? msg.id : -1;
       const idx = typeof msg.idx === "number" ? msg.idx : -1;
       if (!rx || rx.id !== id || idx < 0 || idx >= rx.total) {
-        sendJson(conn, { type: "map_ack", id: id, idx: idx, ok: false });
+        sendReply(conn, { type: "map_ack", id: id, idx: idx, ok: false }, state);
         return;
       }
 
@@ -283,9 +309,13 @@ export default {
       if (rx.received >= rx.total) {
         const finished = rx;
         this.mapRx = null;
+        state.mapStatus = "寫入街景中…";
+        notifyListeners(state);
         this.commitMapFrame(finished);
       } else {
-        sendJson(conn, { type: "map_ack", id: id, idx: idx, ok: true });
+        state.mapStatus = "接收街景 " + rx.received + "/" + rx.total;
+        notifyListeners(state);
+        sendReply(conn, { type: "map_ack", id: id, idx: idx, ok: true }, state);
       }
     }
   },
@@ -316,7 +346,7 @@ export default {
         state.readyState = "已連線";
         state.lastEvent = "通道已開啟";
         notifyListeners(state);
-        sendJson(conn, { type: "view", mode: state.viewMode });
+        sendReply(conn, { type: "view", mode: state.viewMode }, state);
       };
 
       conn.onclose = () => {
@@ -368,6 +398,7 @@ export default {
             state.keepOn = false;
             state.viewMode = "arrow";
             state.mapSrc = "";
+            state.mapStatus = "等待 iPhone 推送街景";
             state.lastEvent = "收到停止指令";
             applyKeepScreenOn(this.brightness, false);
             this.cleanupMapFiles();
@@ -405,12 +436,12 @@ export default {
 
           notifyListeners(state);
 
-          sendJson(conn, {
+          sendReply(conn, {
             type: "ack",
             seq: typeof msg.seq === "number" ? msg.seq : state.seq,
             ok: true,
             mode: state.viewMode
-          });
+          }, state);
         } catch (err) {
           state.lastEvent = "解析失敗";
           notifyListeners(state);
