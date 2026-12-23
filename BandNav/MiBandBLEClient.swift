@@ -75,6 +75,12 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     @Published var lastEvent: String = ""
     @Published var lastAckSummary: String = ""
     @Published var isNavigationSessionActive = false
+    @Published var bandViewMode: String = "arrow"
+    @Published var lastMapTransferStatus: String = ""
+    @Published var isSendingMapImage = false
+
+    var onBandViewModeChanged: ((String) -> Void)?
+    var onNavigationReady: (() -> Void)?
 
     private var central: CBCentralManager!
     private var peripheralsById: [UUID: CBPeripheral] = [:]
@@ -95,6 +101,12 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     private var reconnectTask: Task<Void, Never>?
     private var autoLaunchPending = false
     private var pendingPayload: BandNavigationPayload?
+
+    private var mapFrameId: Int = 0
+    private var mapTransferTask: Task<Void, Never>?
+    private var mapAckContinuation: CheckedContinuation<Bool, Never>?
+    private var waitingMapFrameId: Int?
+    private var waitingMapAckIdx: Int?
 
     var installedBandNavApp: MiBandRpkApp? {
         installedApps.first { $0.packageName == Self.bandAppPackageName }
@@ -212,6 +224,7 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
 
     func disconnect() {
         scanStopTask?.cancel()
+        cancelMapTransfer()
         central.stopScan()
         if let peripheral = activePeripheral {
             if let rxChar, rxChar.isNotifying {
@@ -252,12 +265,13 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         road: String,
         sum: String = "",
         vib: Int = 0,
-        keepOn: Bool = false
+        keepOn: Bool = false,
+        preferredView: String? = nil
     ) {
         guard state == .authenticated else { return }
         let app = installedBandNavApp ?? MiBandRpkApp(packageName: Self.bandAppPackageName, fingerprint: Data(), name: "手環導航")
         navSeq += 1
-        let payloadObj: [String: Any] = [
+        var payloadObj: [String: Any] = [
             "type": "nav",
             "seq": navSeq,
             "dir": dir,
@@ -268,6 +282,9 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
             "vib": vib,
             "keepOn": keepOn
         ]
+        if let preferredView {
+            payloadObj["view"] = preferredView
+        }
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payloadObj, options: []) else {
             log("導航 JSON 編碼失敗")
             return
@@ -284,6 +301,7 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     }
 
     func sendNavigationStop() {
+        cancelMapTransfer()
         guard state == .authenticated else { return }
         let app = installedBandNavApp ?? MiBandRpkApp(packageName: Self.bandAppPackageName, fingerprint: Data(), name: "手環導航")
         navSeq += 1
@@ -294,6 +312,158 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
             MiBandProtocol.encodeRpkMessage(app, payload: jsonData),
             label: "20/8 推送結束導航"
         )
+    }
+
+    func setBandViewMode(_ mode: String) {
+        let normalized = mode == "map" ? "map" : "arrow"
+        bandViewMode = normalized
+        guard state == .authenticated else { return }
+        let app = installedBandNavApp ?? MiBandRpkApp(packageName: Self.bandAppPackageName, fingerprint: Data(), name: "手環導航")
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: ["type": "set_view", "mode": normalized], options: []) else {
+            return
+        }
+        sendEncryptedCommand(
+            MiBandProtocol.encodeRpkSyncStatus(app, connected: true),
+            label: "20/7 確認通道連線"
+        )
+        sendEncryptedCommand(
+            MiBandProtocol.encodeRpkMessage(app, payload: jsonData),
+            label: "20/8 切換手環模式 (\(normalized))"
+        )
+    }
+
+    func cancelMapTransfer() {
+        mapTransferTask?.cancel()
+        mapTransferTask = nil
+        resolveMapAck(false)
+        isSendingMapImage = false
+    }
+
+    /// 將 JPEG／PNG 地圖分塊推送至手環（每塊 ≤ 900B 原始資料 / ~1,200 字元 Base64，逐塊等候手環回執避免溢位）
+    func sendMapImage(_ imageData: Data, ext: String = "jpg", autoSwitchToMap: Bool = false) {
+        guard state == .authenticated, !imageData.isEmpty else { return }
+
+        cancelMapTransfer()
+        let app = installedBandNavApp ?? MiBandRpkApp(packageName: Self.bandAppPackageName, fingerprint: Data(), name: "手環導航")
+        let rawChunkSize = 900
+        var chunks: [String] = []
+        var offset = 0
+        while offset < imageData.count {
+            let end = min(imageData.count, offset + rawChunkSize)
+            chunks.append(imageData.subdata(in: offset..<end).base64EncodedString())
+            offset = end
+        }
+        guard !chunks.isEmpty else { return }
+
+        mapFrameId += 1
+        let frameId = mapFrameId
+        isSendingMapImage = true
+        lastMapTransferStatus = "傳送地圖 #\(frameId)（\(imageData.count)B / \(chunks.count) 塊）…"
+
+        mapTransferTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let startedAt = Date()
+            defer {
+                if self.mapFrameId == frameId {
+                    self.isSendingMapImage = false
+                }
+            }
+
+            self.sendEncryptedCommand(
+                MiBandProtocol.encodeRpkSyncStatus(app, connected: true),
+                label: "20/7 地圖通道同步"
+            )
+
+            let startObj: [String: Any] = [
+                "type": "map_start",
+                "id": frameId,
+                "total": chunks.count,
+                "size": imageData.count,
+                "ext": ext,
+                "autoView": autoSwitchToMap
+            ]
+            guard let startJson = try? JSONSerialization.data(withJSONObject: startObj, options: []) else {
+                self.lastMapTransferStatus = "地圖封裝失敗"
+                return
+            }
+
+            if autoSwitchToMap {
+                self.bandViewMode = "map"
+            }
+
+            self.sendEncryptedCommand(
+                MiBandProtocol.encodeRpkMessage(app, payload: startJson),
+                label: "20/8 地圖開始 #\(frameId) (\(chunks.count) 塊)"
+            )
+            let startOk = await self.waitForMapAck(frameId: frameId, expectedIdx: -1, timeoutSeconds: 2.5)
+            guard startOk, !Task.isCancelled, self.state == .authenticated else {
+                if !Task.isCancelled {
+                    self.lastMapTransferStatus = "地圖 #\(frameId) 開始逾時（請確認手環端已更新至 v0.3.0）"
+                    self.log("✗ \(self.lastMapTransferStatus)")
+                }
+                return
+            }
+
+            for (idx, b64) in chunks.enumerated() {
+                guard !Task.isCancelled, self.state == .authenticated else { return }
+                let chunkObj: [String: Any] = [
+                    "type": "map_chunk",
+                    "id": frameId,
+                    "idx": idx,
+                    "data": b64
+                ]
+                guard let chunkJson = try? JSONSerialization.data(withJSONObject: chunkObj, options: []) else {
+                    self.lastMapTransferStatus = "地圖分塊編碼失敗"
+                    return
+                }
+                self.sendEncryptedCommand(
+                    MiBandProtocol.encodeRpkMessage(app, payload: chunkJson),
+                    label: "20/8 地圖 #\(frameId) [\(idx + 1)/\(chunks.count)]"
+                )
+
+                let isLast = idx == chunks.count - 1
+                let expectedIdx = isLast ? Int.max : idx
+                let timeout = isLast ? 4.0 : 2.5
+                let ok = await self.waitForMapAck(frameId: frameId, expectedIdx: expectedIdx, timeoutSeconds: timeout)
+                guard ok, !Task.isCancelled, self.state == .authenticated else {
+                    if !Task.isCancelled {
+                        self.lastMapTransferStatus = "地圖 #\(frameId) 第 \(idx + 1)/\(chunks.count) 塊失敗或逾時"
+                        self.log("✗ \(self.lastMapTransferStatus)")
+                    }
+                    return
+                }
+            }
+
+            let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+            self.lastMapTransferStatus = "地圖 #\(frameId) 已顯示（\(imageData.count)B · \(elapsedMs)ms）"
+            self.log("✓ \(self.lastMapTransferStatus)")
+        }
+    }
+
+    private func waitForMapAck(frameId: Int, expectedIdx: Int, timeoutSeconds: Double) async -> Bool {
+        resolveMapAck(false)
+        waitingMapFrameId = frameId
+        waitingMapAckIdx = expectedIdx
+        return await withCheckedContinuation { continuation in
+            self.mapAckContinuation = continuation
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                guard let self,
+                      self.waitingMapFrameId == frameId,
+                      self.waitingMapAckIdx == expectedIdx
+                else { return }
+                self.resolveMapAck(false)
+            }
+        }
+    }
+
+    private func resolveMapAck(_ ok: Bool) {
+        waitingMapFrameId = nil
+        waitingMapAckIdx = nil
+        if let continuation = mapAckContinuation {
+            mapAckContinuation = nil
+            continuation.resume(returning: ok)
+        }
     }
 
     func startNavigationSession(autoLaunch: Bool, initialPayload: BandNavigationPayload?) {
@@ -313,7 +483,7 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     }
 
     @discardableResult
-    func pushNavigationPayload(_ payload: BandNavigationPayload) -> Bool {
+    func pushNavigationPayload(_ payload: BandNavigationPayload, preferredView: String? = nil) -> Bool {
         pendingPayload = payload
         if state == .authenticated {
             sendNavigationFrame(
@@ -323,7 +493,8 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
                 road: payload.road,
                 sum: payload.sum,
                 vib: payload.vib,
-                keepOn: payload.keepOn
+                keepOn: payload.keepOn,
+                preferredView: preferredView
             )
             return true
         }
@@ -338,6 +509,7 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         autoLaunchPending = false
         pendingPayload = nil
         reconnectTask?.cancel()
+        cancelMapTransfer()
         if sendStop && state == .authenticated {
             sendNavigationStop()
         }
@@ -359,7 +531,7 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
             launchBandNavApp()
             if let payload = pendingPayload {
                 Task {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    try? await Task.sleep(nanoseconds: 550_000_000)
                     guard self.isNavigationSessionActive, self.state == .authenticated else { return }
                     let latest = self.pendingPayload ?? payload
                     self.sendNavigationFrame(
@@ -369,8 +541,10 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
                         road: latest.road,
                         sum: latest.sum,
                         vib: latest.vib,
-                        keepOn: latest.keepOn
+                        keepOn: latest.keepOn,
+                        preferredView: self.bandViewMode
                     )
+                    self.onNavigationReady?()
                 }
             }
         } else if let payload = pendingPayload {
@@ -381,8 +555,10 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
                 road: payload.road,
                 sum: payload.sum,
                 vib: payload.vib,
-                keepOn: payload.keepOn
+                keepOn: payload.keepOn,
+                preferredView: bandViewMode
             )
+            onNavigationReady?()
         }
     }
 
@@ -414,11 +590,13 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     }
 
     private func resetSessionData() {
+        cancelMapTransfer()
         standardBatteryLevel = nil
         encryptedBatteryLevel = nil
         deviceInfo = nil
         installedApps = []
         lastAckSummary = ""
+        lastMapTransferStatus = ""
         rxChar = nil
         txChar = nil
         sessionKeys = nil
@@ -616,21 +794,71 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         case (MiBandProtocol.cmdRpk, MiBandProtocol.rpkSubtypeWearMessage):
             if let rpk = cmd.rpkBytes {
                 let (app, payload) = MiBandProtocol.decodeRpkMessage(rpk)
-                let text = String(data: payload, encoding: .utf8) ?? "\(payload.count)B"
-                let rttText: String
-                if let sent = lastNavSendDate {
-                    let ms = Int(Date().timeIntervalSince(sent) * 1000)
-                    rttText = "（延遲 \(ms)ms）"
-                } else {
-                    rttText = ""
-                }
-                lastAckSummary = "\(text)\(rttText)"
-                log("✓ 收到手環回執 [\(app?.packageName ?? "rpk")]：\(text)\(rttText)")
+                handleWearMessage(payload, packageName: app?.packageName ?? "rpk")
             }
 
         default:
             break
         }
+    }
+
+    private func handleWearMessage(_ payload: Data, packageName: String) {
+        let text = String(data: payload, encoding: .utf8) ?? "\(payload.count)B"
+        if let json = (try? JSONSerialization.jsonObject(with: payload, options: [])) as? [String: Any],
+           let type = json["type"] as? String {
+            if type != "view",
+               let reportedMode = json["mode"] as? String,
+               (reportedMode == "map" || reportedMode == "arrow"),
+               reportedMode != bandViewMode {
+                bandViewMode = reportedMode
+                onBandViewModeChanged?(reportedMode)
+            }
+
+            switch type {
+            case "map_ack":
+                let frameId = (json["id"] as? Int) ?? -1
+                let idx = (json["idx"] as? Int) ?? -99
+                let ok = (json["ok"] as? Bool) ?? false
+                if frameId == waitingMapFrameId && idx == waitingMapAckIdx {
+                    resolveMapAck(ok)
+                }
+                return
+
+            case "map_done":
+                let frameId = (json["id"] as? Int) ?? -1
+                let ok = (json["ok"] as? Bool) ?? false
+                if frameId == waitingMapFrameId && waitingMapAckIdx == Int.max {
+                    resolveMapAck(ok)
+                }
+                lastAckSummary = text
+                log("← 地圖回執 [\(packageName)]：\(text)")
+                return
+
+            case "view":
+                let mode = (json["mode"] as? String) == "map" ? "map" : "arrow"
+                let changed = mode != bandViewMode
+                bandViewMode = mode
+                lastAckSummary = "手環切換為：\(mode == "map" ? "街道地圖" : "大箭頭")"
+                log("← 手環切換顯示模式：\(mode)")
+                if changed || mode == "map" {
+                    onBandViewModeChanged?(mode)
+                }
+                return
+
+            default:
+                break
+            }
+        }
+
+        let rttText: String
+        if let sent = lastNavSendDate {
+            let ms = Int(Date().timeIntervalSince(sent) * 1000)
+            rttText = "（延遲 \(ms)ms）"
+        } else {
+            rttText = ""
+        }
+        lastAckSummary = "\(text)\(rttText)"
+        log("✓ 收到手環回執 [\(packageName)]：\(text)\(rttText)")
     }
 
     private func handleAuthStep2(_ cmd: MiBandCommand) {
@@ -770,6 +998,7 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        cancelMapTransfer()
         if case .failed = state {
             scheduleReconnectIfNeeded()
             return

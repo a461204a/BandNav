@@ -11,6 +11,48 @@ const ICON_MAP = {
   idle: "/common/icons/idle.png"
 };
 
+const B64_LOOKUP = (function () {
+  const table = new Int16Array(128);
+  for (let i = 0; i < 128; i++) table[i] = -1;
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < chars.length; i++) {
+    table[chars.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
+function decodeBase64ToBytes(str) {
+  if (typeof str !== "string" || str.length === 0) {
+    return new Uint8Array(0);
+  }
+  const len = str.length;
+  let padding = 0;
+  if (len >= 1 && str.charCodeAt(len - 1) === 61) padding++;
+  if (len >= 2 && str.charCodeAt(len - 2) === 61) padding++;
+  const outLen = Math.max(0, ((len * 3) >> 2) - padding);
+  const out = new Uint8Array(outLen);
+  let outIdx = 0;
+  let buf = 0;
+  let bits = 0;
+
+  for (let i = 0; i < len; i++) {
+    const code = str.charCodeAt(i);
+    if (code === 61) break;
+    if (code >= 128) continue;
+    const val = B64_LOOKUP[code];
+    if (val < 0) continue;
+    buf = (buf << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      if (outIdx < outLen) {
+        out[outIdx++] = (buf >> bits) & 0xff;
+      }
+    }
+  }
+  return outIdx === outLen ? out : out.subarray(0, outIdx);
+}
+
 function createNavState() {
   return {
     status: "idle",
@@ -21,6 +63,10 @@ function createNavState() {
     road: "請從 iPhone 開始導航",
     summary: "",
     keepOn: false,
+    viewMode: "arrow",
+    mapSrc: "",
+    mapSlot: 0,
+    mapFrameCount: 0,
     seq: 0,
     inboundCount: 0,
     readyState: "檢查中",
@@ -47,16 +93,201 @@ function applyKeepScreenOn(brightness, enabled) {
   } catch (e) {}
 }
 
+function sendJson(conn, obj) {
+  if (!conn) return;
+  try {
+    conn.send({ data: JSON.stringify(obj) });
+  } catch (e) {}
+}
+
 export default {
   navState: null,
   connect: null,
   brightness: null,
+  fileApi: null,
+  mapRx: null,
 
   setKeepScreenOn(enabled) {
     if (this.navState) {
       this.navState.keepOn = !!enabled;
     }
     applyKeepScreenOn(this.brightness, !!enabled);
+  },
+
+  setViewMode(mode, notifyPhone) {
+    const state = this.navState;
+    if (!state) return;
+    const nextMode = mode === "map" ? "map" : "arrow";
+    state.viewMode = nextMode;
+    state.lastEvent = nextMode === "map" ? "切換地圖模式" : "切換大箭頭模式";
+    notifyListeners(state);
+    if (notifyPhone) {
+      sendJson(this.connect, { type: "view", mode: nextMode });
+    }
+  },
+
+  toggleViewMode() {
+    if (!this.navState) return;
+    const nextMode = this.navState.viewMode === "map" ? "arrow" : "map";
+    this.setViewMode(nextMode, true);
+  },
+
+  cleanupMapFiles() {
+    const fileApi = this.fileApi;
+    if (!fileApi || typeof fileApi.delete !== "function") return;
+    const paths = [
+      "internal://files/map_0.jpg",
+      "internal://files/map_1.jpg",
+      "internal://files/map_0.png",
+      "internal://files/map_1.png"
+    ];
+    for (let i = 0; i < paths.length; i++) {
+      try {
+        fileApi.delete({ uri: paths[i] });
+      } catch (e) {}
+    }
+  },
+
+  commitMapFrame(rx) {
+    const state = this.navState;
+    const fileApi = this.fileApi;
+    const conn = this.connect;
+    if (!state || !rx) return;
+
+    if (!fileApi || typeof fileApi.writeArrayBuffer !== "function") {
+      state.lastEvent = "缺少 file 模組";
+      notifyListeners(state);
+      sendJson(conn, { type: "map_done", id: rx.id, ok: false, code: -1 });
+      return;
+    }
+
+    let totalLen = 0;
+    for (let i = 0; i < rx.total; i++) {
+      if (!rx.chunks[i]) {
+        state.lastEvent = "缺塊 #" + i;
+        notifyListeners(state);
+        sendJson(conn, { type: "map_done", id: rx.id, ok: false, code: -2 });
+        return;
+      }
+      totalLen += rx.chunks[i].length;
+    }
+
+    const merged = new Uint8Array(totalLen);
+    let offset = 0;
+    for (let i = 0; i < rx.total; i++) {
+      merged.set(rx.chunks[i], offset);
+      offset += rx.chunks[i].length;
+    }
+
+    const nextSlot = state.mapSlot === 0 ? 1 : 0;
+    const ext = rx.ext === "png" ? "png" : "jpg";
+    const targetUri = "internal://files/map_" + nextSlot + "." + ext;
+
+    const doWrite = () => {
+      try {
+        fileApi.writeArrayBuffer({
+          uri: targetUri,
+          buffer: merged,
+          append: false,
+          success() {
+            state.mapSlot = nextSlot;
+            state.mapSrc = targetUri;
+            state.mapFrameCount += 1;
+            state.lastEvent = "地圖 #" + rx.id + " (" + totalLen + "B)";
+            notifyListeners(state);
+            sendJson(conn, {
+              type: "map_done",
+              id: rx.id,
+              ok: true,
+              slot: nextSlot,
+              bytes: totalLen,
+              mode: state.viewMode
+            });
+          },
+          fail(data, code) {
+            state.lastEvent = "寫圖失敗:" + code;
+            notifyListeners(state);
+            sendJson(conn, { type: "map_done", id: rx.id, ok: false, code: code || 300 });
+          }
+        });
+      } catch (e) {
+        state.lastEvent = "寫圖異常";
+        notifyListeners(state);
+        sendJson(conn, { type: "map_done", id: rx.id, ok: false, code: -3 });
+      }
+    };
+
+    if (typeof fileApi.delete === "function") {
+      try {
+        fileApi.delete({
+          uri: targetUri,
+          complete() {
+            doWrite();
+          }
+        });
+      } catch (e) {
+        doWrite();
+      }
+    } else {
+      doWrite();
+    }
+  },
+
+  handleMapMessage(msg) {
+    const state = this.navState;
+    const conn = this.connect;
+
+    if (msg.type === "map_start") {
+      const id = typeof msg.id === "number" ? msg.id : 0;
+      const total = typeof msg.total === "number" ? msg.total : 0;
+      const ext = msg.ext === "png" ? "png" : "jpg";
+
+      if (total <= 0 || total > 64) {
+        state.lastEvent = "地圖分塊數無效:" + total;
+        notifyListeners(state);
+        sendJson(conn, { type: "map_ack", id: id, idx: -1, ok: false });
+        return;
+      }
+
+      this.mapRx = {
+        id: id,
+        total: total,
+        ext: ext,
+        chunks: new Array(total),
+        received: 0
+      };
+
+      if (msg.autoView === true && state.viewMode !== "map") {
+        state.viewMode = "map";
+      }
+      state.lastEvent = "收圖 #" + id + " (0/" + total + ")";
+      notifyListeners(state);
+      sendJson(conn, { type: "map_ack", id: id, idx: -1, ok: true, mode: state.viewMode });
+      return;
+    }
+
+    if (msg.type === "map_chunk") {
+      const rx = this.mapRx;
+      const id = typeof msg.id === "number" ? msg.id : -1;
+      const idx = typeof msg.idx === "number" ? msg.idx : -1;
+      if (!rx || rx.id !== id || idx < 0 || idx >= rx.total) {
+        sendJson(conn, { type: "map_ack", id: id, idx: idx, ok: false });
+        return;
+      }
+
+      if (!rx.chunks[idx]) {
+        rx.received += 1;
+      }
+      rx.chunks[idx] = decodeBase64ToBytes(msg.data || "");
+
+      if (rx.received >= rx.total) {
+        const finished = rx;
+        this.mapRx = null;
+        this.commitMapFrame(finished);
+      } else {
+        sendJson(conn, { type: "map_ack", id: id, idx: idx, ok: true });
+      }
+    }
   },
 
   onCreate() {
@@ -70,6 +301,12 @@ export default {
     }
 
     try {
+      this.fileApi = require("@system.file");
+    } catch (e) {
+      this.fileApi = null;
+    }
+
+    try {
       const interconnect = require("@system.interconnect");
       const vibrator = require("@system.vibrator");
       const conn = interconnect.instance();
@@ -79,11 +316,13 @@ export default {
         state.readyState = "已連線";
         state.lastEvent = "通道已開啟";
         notifyListeners(state);
+        sendJson(conn, { type: "view", mode: state.viewMode });
       };
 
       conn.onclose = () => {
         state.readyState = "已斷開";
         state.lastEvent = "通道已關閉";
+        this.mapRx = null;
         applyKeepScreenOn(this.brightness, false);
         notifyListeners(state);
       };
@@ -107,7 +346,18 @@ export default {
           state.lastUpdatedAt = Date.now();
           state.readyState = "已連線";
 
+          if (msg.type === "map_start" || msg.type === "map_chunk") {
+            this.handleMapMessage(msg);
+            return;
+          }
+
+          if (msg.type === "set_view") {
+            this.setViewMode(msg.mode === "map" ? "map" : "arrow", true);
+            return;
+          }
+
           if (msg.type === "stop") {
+            this.mapRx = null;
             state.status = "idle";
             state.dir = "idle";
             state.iconSrc = ICON_MAP.idle;
@@ -116,8 +366,11 @@ export default {
             state.road = "等待下次導航";
             state.summary = "";
             state.keepOn = false;
+            state.viewMode = "arrow";
+            state.mapSrc = "";
             state.lastEvent = "收到停止指令";
             applyKeepScreenOn(this.brightness, false);
+            this.cleanupMapFiles();
           } else {
             const dir = typeof msg.dir === "string" && ICON_MAP[msg.dir] ? msg.dir : "straight";
             state.status = dir === "arrive" ? "arrived" : "navigating";
@@ -129,6 +382,13 @@ export default {
             state.summary = typeof msg.sum === "string" ? msg.sum : "";
             state.seq = typeof msg.seq === "number" ? msg.seq : state.seq + 1;
             state.lastEvent = "幀 #" + state.seq + " (" + dir + ")";
+
+            if (msg.view === "map" || msg.view === "arrow") {
+              state.viewMode = msg.view;
+            }
+            if (dir === "arrive") {
+              state.viewMode = "arrow";
+            }
 
             const keepOn = dir === "arrive" ? false : !!msg.keepOn;
             if (state.keepOn !== keepOn) {
@@ -145,15 +405,12 @@ export default {
 
           notifyListeners(state);
 
-          try {
-            conn.send({
-              data: JSON.stringify({
-                type: "ack",
-                seq: typeof msg.seq === "number" ? msg.seq : state.seq,
-                ok: true
-              })
-            });
-          } catch (se) {}
+          sendJson(conn, {
+            type: "ack",
+            seq: typeof msg.seq === "number" ? msg.seq : state.seq,
+            ok: true,
+            mode: state.viewMode
+          });
         } catch (err) {
           state.lastEvent = "解析失敗";
           notifyListeners(state);

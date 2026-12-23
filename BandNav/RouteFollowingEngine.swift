@@ -95,6 +95,63 @@ struct RouteFollowingEngine {
         maneuvers.first { $0.distanceAlongRoute > progress + epsilon }
     }
 
+    func coordinate(at distanceAlongRoute: CLLocationDistance) -> CLLocationCoordinate2D? {
+        guard !coordinates.isEmpty else { return nil }
+        if coordinates.count == 1 || distanceAlongRoute <= 0 {
+            return coordinates.first
+        }
+        if distanceAlongRoute >= totalDistance {
+            return coordinates.last
+        }
+        for index in 1..<coordinates.count {
+            let segStart = cumulative[index - 1]
+            let segEnd = cumulative[index]
+            if distanceAlongRoute <= segEnd {
+                let len = segEnd - segStart
+                let t = len > 0 ? (distanceAlongRoute - segStart) / len : 0
+                let a = coordinates[index - 1]
+                let b = coordinates[index]
+                return CLLocationCoordinate2D(
+                    latitude: a.latitude + (b.latitude - a.latitude) * t,
+                    longitude: a.longitude + (b.longitude - a.longitude) * t
+                )
+            }
+        }
+        return coordinates.last
+    }
+
+    func walkedIndex(at distanceAlongRoute: CLLocationDistance) -> Int {
+        guard cumulative.count > 1 else { return 0 }
+        for index in 1..<cumulative.count {
+            if cumulative[index] >= distanceAlongRoute {
+                return index - 1
+            }
+        }
+        return cumulative.count - 1
+    }
+
+    func routeBearing(at progress: CLLocationDistance, lookahead: CLLocationDistance = 20) -> CLLocationDirection? {
+        guard coordinates.count > 1 else { return nil }
+        let startDist = min(max(0, progress), max(0, totalDistance - 1))
+        let endDist = min(totalDistance, startDist + max(6, lookahead))
+        guard endDist > startDist + 0.5,
+              let from = coordinate(at: startDist),
+              let to = coordinate(at: endDist)
+        else { return nil }
+        return Self.bearing(from: from, to: to)
+    }
+
+    static func bearing(from: CLLocationCoordinate2D, to: CLLocationCoordinate2D) -> CLLocationDirection {
+        let lat1 = from.latitude * .pi / 180
+        let lat2 = to.latitude * .pi / 180
+        let dLon = (to.longitude - from.longitude) * .pi / 180
+        let y = sin(dLon) * cos(lat2)
+        let x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLon)
+        let rad = atan2(y, x)
+        let deg = rad * 180 / .pi
+        return deg >= 0 ? deg : deg + 360
+    }
+
     private func project(
         _ coordinate: CLLocationCoordinate2D,
         minDistance: CLLocationDistance?,

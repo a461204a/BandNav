@@ -323,11 +323,21 @@ struct NavigationTab: View {
                     .font(.caption.bold())
                 Spacer()
             } else if ble.isReadyForBandNavigation {
-                Image(systemName: "applewatch.radiowaves.left.and.right").foregroundStyle(.green)
-                Text("手環直連中（B 級大箭頭）")
+                Image(systemName: ble.bandViewMode == "map" ? "map.fill" : "applewatch.radiowaves.left.and.right")
+                    .foregroundStyle(.green)
+                Text(ble.bandViewMode == "map" ? "手環直連（街道地圖）" : "手環直連（大箭頭）")
                     .font(.caption.bold())
                 Spacer()
-                Button("喚醒手環頁") {
+                Button(ble.bandViewMode == "map" ? "切箭頭" : "切地圖") {
+                    let target = ble.bandViewMode == "map" ? "arrow" : "map"
+                    ble.setBandViewMode(target)
+                    if target == "map" {
+                        model.triggerImmediateMapPush()
+                    }
+                }
+                .font(.caption.bold())
+                .buttonStyle(.bordered)
+                Button("喚醒") {
                     ble.launchBandNavApp()
                 }
                 .font(.caption.bold())
@@ -379,6 +389,9 @@ struct SettingsTab: View {
     @AppStorage("deliveryMode") private var deliveryModeRaw = NavigationDeliveryMode.bandDirect.rawValue
     @AppStorage("bandAutoLaunch") private var bandAutoLaunch = true
     @AppStorage("bandKeepScreenOn") private var bandKeepScreenOn = false
+    @AppStorage("bandMiniMapEnabled") private var bandMiniMapEnabled = true
+    @AppStorage("bandDefaultViewMode") private var bandDefaultViewMode = "arrow"
+    @AppStorage("bandMapStyle") private var bandMapStyleRaw = BandMapStyle.voyagerLight.rawValue
     @AppStorage("includeRoadName") private var includeRoadName = true
     @AppStorage("voiceAnnouncements") private var voiceAnnouncements = false
     @AppStorage("remind100") private var remind100 = true
@@ -397,6 +410,20 @@ struct SettingsTab: View {
                     Toggle("開始導航自動喚醒手環頁", isOn: $bandAutoLaunch)
                     Toggle("導航期間手環螢幕常亮", isOn: $bandKeepScreenOn)
                 }
+                Section("階段 C：手環迷你街道地圖") {
+                    Toggle("啟用手環迷你地圖", isOn: $bandMiniMapEnabled)
+                    if bandMiniMapEnabled {
+                        Picker("導航預設畫面", selection: $bandDefaultViewMode) {
+                            Text("滿版大箭頭（最省電）").tag("arrow")
+                            Text("街道迷你地圖（類 Google／Apple 地圖）").tag("map")
+                        }
+                        Picker("地圖色彩樣式", selection: $bandMapStyleRaw) {
+                            ForEach(BandMapStyle.allCases) { style in
+                                Text(style.label).tag(style.rawValue)
+                            }
+                        }
+                    }
+                }
                 Section("顯示與播報內容") {
                     Toggle("包含道路名稱／完整指示", isOn: $includeRoadName)
                     Toggle("語音播報（繁體中文）", isOn: $voiceAnnouncements)
@@ -407,7 +434,7 @@ struct SettingsTab: View {
                     Toggle("轉彎時 12 公尺內（長震）", isOn: $remindTurn)
                 }
                 Section {
-                    Text("B 級模式下手環即時顯示滿版大箭頭與剩餘距離（手環若暫時斷線會自動降級以 A 級通知保底）。「手環螢幕常亮」預設關閉以省電，震動時抬腕亮屏即可看到最新大箭頭。")
+                    Text("導航期間輕點手環螢幕即可在「滿版大箭頭」與「街道迷你地圖」間即時切換。停在大箭頭模式時不會下載或傳送地圖圖磚以節省電量；地圖採純 CPU 合成，手機鎖屏放口袋也能持續更新。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

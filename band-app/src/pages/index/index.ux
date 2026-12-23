@@ -1,16 +1,57 @@
 <template>
-  <div class="page">
-    <image class="nav-icon" src="{{ iconSrc }}"></image>
-    <text class="title" onlongpress="toggleDebug">{{ title }}</text>
-    <text class="distance-short" if="{{ showShortDist }}">{{ distanceText }}</text>
-    <text class="distance-long" if="{{ showLongDist }}">{{ distanceText }}</text>
-    <text class="road" if="{{ showRoad }}">{{ road }}</text>
-    <text class="summary" if="{{ showSummary }}">{{ summary }}</text>
-    <div class="diag" if="{{ debugVisible }}">
-      <text class="diag-line">連線 {{ readyState }}</text>
-      <text class="diag-line">已收 {{ inboundCount }} 幀</text>
-      <text class="diag-line">{{ lastEvent }}</text>
+  <div class="root">
+    <!-- 模式一：滿版大箭頭（階段 B） -->
+    <div class="page" if="{{ isArrowMode }}" onclick="onTapSwitch">
+      <image class="nav-icon" src="{{ iconSrc }}"></image>
+      <text class="title" onlongpress="toggleDebug">{{ title }}</text>
+      <text class="distance-short" if="{{ showShortDist }}">{{ distanceText }}</text>
+      <text class="distance-long" if="{{ showLongDist }}">{{ distanceText }}</text>
+      <text class="road" if="{{ showRoad }}">{{ road }}</text>
+      <text class="summary" if="{{ showSummary }}">{{ summary }}</text>
+      <text class="mode-hint" if="{{ !debugVisible }}">點擊切換地圖</text>
+      <div class="diag" if="{{ debugVisible }}">
+        <text class="diag-line">連線 {{ readyState }} · 圖 {{ mapFrameCount }}</text>
+        <text class="diag-line">已收 {{ inboundCount }} 幀</text>
+        <text class="diag-line">{{ lastEvent }}</text>
+      </div>
     </div>
+
+    <!-- 模式二：街道迷你地圖＋底部浮動轉彎卡（階段 C） -->
+    <stack class="map-page" if="{{ isMapMode }}" onclick="onTapSwitch">
+      <image
+        class="map-img"
+        if="{{ hasMapImage }}"
+        src="{{ mapSrc }}"
+        alt="blank"
+        onerror="onMapError"
+      ></image>
+
+      <div class="map-placeholder" if="{{ !hasMapImage }}">
+        <text class="placeholder-title">地圖載入中</text>
+        <text class="placeholder-sub">等待 iPhone 推送街景</text>
+        <text class="placeholder-sub">點擊切回大箭頭</text>
+      </div>
+
+      <div class="top-pill-wrap">
+        <div class="top-pill">
+          <text class="top-pill-text" onlongpress="toggleDebug">{{ topBadgeText }}</text>
+        </div>
+      </div>
+
+      <div class="map-diag" if="{{ debugVisible }}">
+        <text class="map-diag-line">{{ readyState }} · 圖#{{ mapFrameCount }}</text>
+        <text class="map-diag-line">{{ lastEvent }}</text>
+      </div>
+
+      <div class="bottom-card">
+        <div class="card-top-row">
+          <image class="mini-icon" src="{{ iconSrc }}"></image>
+          <text class="card-main">{{ cardHeadline }}</text>
+        </div>
+        <text class="card-sub" if="{{ showCardSub }}">{{ cardSubline }}</text>
+        <text class="card-road" if="{{ showRoad }}">{{ road }}</text>
+      </div>
+    </stack>
   </div>
 </template>
 
@@ -23,6 +64,8 @@ function setIfChanged(page, key, value) {
 
 export default {
   data: {
+    isArrowMode: true,
+    isMapMode: false,
     iconSrc: "/common/icons/idle.png",
     title: "等待導航",
     distanceText: "",
@@ -32,6 +75,13 @@ export default {
     showRoad: true,
     summary: "",
     showSummary: false,
+    mapSrc: "",
+    hasMapImage: false,
+    mapFrameCount: 0,
+    topBadgeText: "街道地圖",
+    cardHeadline: "等待導航",
+    cardSubline: "",
+    showCardSub: false,
     debugVisible: false,
     readyState: "檢查中",
     inboundCount: 0,
@@ -39,6 +89,7 @@ export default {
   },
 
   onInit() {
+    this._lastLongPressAt = 0;
     this._listener = (state) => {
       this.applyState(state);
     };
@@ -76,8 +127,27 @@ export default {
     this.onHide();
   },
 
+  onTapSwitch() {
+    if (Date.now() - this._lastLongPressAt < 600) {
+      return;
+    }
+    const def = this.$app && this.$app.$def;
+    if (def && typeof def.toggleViewMode === "function") {
+      def.toggleViewMode();
+    }
+  },
+
   toggleDebug() {
+    this._lastLongPressAt = Date.now();
     this.debugVisible = !this.debugVisible;
+  },
+
+  onMapError() {
+    const state = this.getSharedState();
+    if (state) {
+      state.lastEvent = "圖片解碼失敗";
+      setIfChanged(this, "lastEvent", state.lastEvent);
+    }
   },
 
   getSharedState() {
@@ -86,6 +156,10 @@ export default {
   },
 
   applyState(state) {
+    const isMap = state.viewMode === "map";
+    setIfChanged(this, "isMapMode", isMap);
+    setIfChanged(this, "isArrowMode", !isMap);
+
     setIfChanged(this, "iconSrc", state.iconSrc);
     setIfChanged(this, "title", state.title);
 
@@ -104,6 +178,22 @@ export default {
     setIfChanged(this, "summary", sum);
     setIfChanged(this, "showSummary", sum.length > 0);
 
+    const mapSrc = state.mapSrc || "";
+    setIfChanged(this, "mapSrc", mapSrc);
+    setIfChanged(this, "hasMapImage", mapSrc.length > 0);
+    setIfChanged(this, "mapFrameCount", state.mapFrameCount || 0);
+
+    setIfChanged(this, "topBadgeText", sum.length > 0 ? sum : "街道地圖");
+    if (hasDist) {
+      setIfChanged(this, "cardHeadline", dist);
+      setIfChanged(this, "cardSubline", state.title || "");
+      setIfChanged(this, "showCardSub", (state.title || "").length > 0);
+    } else {
+      setIfChanged(this, "cardHeadline", state.title || "導航中");
+      setIfChanged(this, "cardSubline", "");
+      setIfChanged(this, "showCardSub", false);
+    }
+
     setIfChanged(this, "readyState", state.readyState);
     setIfChanged(this, "inboundCount", state.inboundCount);
     setIfChanged(this, "lastEvent", state.lastEvent);
@@ -112,6 +202,12 @@ export default {
 </script>
 
 <style>
+.root {
+  width: 212px;
+  height: 520px;
+  background-color: #000000;
+}
+
 .page {
   flex-direction: column;
   justify-content: center;
@@ -172,12 +268,21 @@ export default {
   color: #b0bec5;
   text-align: center;
   width: 100%;
+  margin-bottom: 8px;
+}
+
+.mode-hint {
+  font-size: 16px;
+  color: #546e7a;
+  text-align: center;
+  width: 100%;
+  margin-top: 6px;
 }
 
 .diag {
   flex-direction: column;
   align-items: center;
-  margin-top: 12px;
+  margin-top: 10px;
   width: 100%;
 }
 
@@ -186,5 +291,144 @@ export default {
   color: #78909c;
   text-align: center;
   width: 100%;
+}
+
+/* 階段 C：迷你街道地圖模式 */
+.map-page {
+  width: 212px;
+  height: 520px;
+  background-color: #0d1624;
+}
+
+.map-img {
+  width: 212px;
+  height: 520px;
+  object-fit: cover;
+}
+
+.map-placeholder {
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  width: 212px;
+  height: 340px;
+  top: 20px;
+  left: 0px;
+}
+
+.placeholder-title {
+  font-size: 28px;
+  font-weight: bold;
+  color: #33d6ff;
+  text-align: center;
+  margin-bottom: 8px;
+}
+
+.placeholder-sub {
+  font-size: 18px;
+  color: #90a4ae;
+  text-align: center;
+  margin-bottom: 4px;
+}
+
+.top-pill-wrap {
+  width: 212px;
+  top: 22px;
+  left: 0px;
+  justify-content: center;
+  align-items: center;
+}
+
+.top-pill {
+  background-color: rgba(10, 16, 28, 0.82);
+  border-radius: 14px;
+  padding-left: 12px;
+  padding-right: 12px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.top-pill-text {
+  font-size: 18px;
+  font-weight: bold;
+  color: #e2f1ff;
+  text-align: center;
+}
+
+.map-diag {
+  flex-direction: column;
+  align-items: center;
+  width: 196px;
+  top: 58px;
+  left: 8px;
+  background-color: rgba(0, 0, 0, 0.72);
+  border-radius: 10px;
+  padding: 4px;
+}
+
+.map-diag-line {
+  font-size: 15px;
+  color: #b0bec5;
+  text-align: center;
+}
+
+.bottom-card {
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  width: 196px;
+  height: 154px;
+  top: 342px;
+  left: 8px;
+  background-color: rgba(11, 18, 32, 0.92);
+  border-radius: 26px;
+  border-width: 2px;
+  border-color: #294161;
+  padding-left: 10px;
+  padding-right: 10px;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.card-top-row {
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  margin-bottom: 4px;
+}
+
+.mini-icon {
+  width: 44px;
+  height: 44px;
+  margin-right: 8px;
+}
+
+.card-main {
+  font-size: 34px;
+  font-weight: bold;
+  color: #ffffff;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.card-sub {
+  font-size: 22px;
+  font-weight: bold;
+  color: #00ff99;
+  text-align: center;
+  width: 100%;
+  lines: 1;
+  text-overflow: ellipsis;
+  margin-bottom: 2px;
+}
+
+.card-road {
+  font-size: 19px;
+  color: #8ce4ff;
+  text-align: center;
+  width: 100%;
+  lines: 2;
+  text-overflow: ellipsis;
 }
 </style>

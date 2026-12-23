@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct BandTab: View {
@@ -8,6 +9,9 @@ struct BandTab: View {
     @State private var importMessage: String?
     @State private var extractedKeys: [ExtractedBandKey] = []
     @State private var showingPicker = false
+    @State private var isRenderingTestMap = false
+    @State private var testMapPreview: UIImage?
+    @State private var testMapInfo = ""
 
     var body: some View {
         NavigationStack {
@@ -261,10 +265,83 @@ struct BandTab: View {
                                 Label("推送：結束導航", systemImage: "stop.circle")
                             }
                         }
+
+                        Section("6. 階段 C：手環迷你街道地圖測試") {
+                            HStack {
+                                Text("手環目前畫面")
+                                Spacer()
+                                Text(ble.bandViewMode == "map" ? "街道地圖模式" : "滿版大箭頭模式")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(ble.bandViewMode == "map" ? .blue : .green)
+                            }
+
+                            if !ble.lastMapTransferStatus.isEmpty {
+                                Text(ble.lastMapTransferStatus)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            HStack {
+                                Button("切至大箭頭") {
+                                    ble.setBandViewMode("arrow")
+                                }
+                                .buttonStyle(.bordered)
+
+                                Button("切至街道地圖") {
+                                    ble.setBandViewMode("map")
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            Button {
+                                sendSampleMap(style: .voyagerLight)
+                            } label: {
+                                Label(
+                                    isRenderingTestMap ? "正在合成街道圖磚…" : "推送測試地圖（明亮街道）",
+                                    systemImage: "map.fill"
+                                )
+                            }
+                            .disabled(isRenderingTestMap || ble.isSendingMapImage)
+
+                            Button {
+                                sendSampleMap(style: .darkMatter)
+                            } label: {
+                                Label(
+                                    isRenderingTestMap ? "正在合成街道圖磚…" : "推送測試地圖（深色 OLED）",
+                                    systemImage: "moon.stars.fill"
+                                )
+                            }
+                            .disabled(isRenderingTestMap || ble.isSendingMapImage)
+
+                            if let preview = testMapPreview {
+                                HStack(spacing: 12) {
+                                    Image(uiImage: preview)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 88, height: 192)
+                                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 16)
+                                                .stroke(.secondary.opacity(0.3), lineWidth: 1)
+                                        )
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("手機端算圖預覽")
+                                            .font(.subheadline.bold())
+                                        Text(testMapInfo)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Text("點一下手環螢幕，即可在「大箭頭」與「街道地圖」之間即時切換。")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
                     }
                 }
             }
-            .navigationTitle("手環直連 (B0/B1)")
+            .navigationTitle("手環直連 (B/C)")
             .onAppear {
                 loadSavedKey()
                 ble.refreshCandidates()
@@ -364,5 +441,39 @@ struct BandTab: View {
             loadSavedKey()
         }
         ble.connectAndProbe(authKeyHex: key, peripheralId: peripheralId)
+    }
+
+    private func sendSampleMap(style: BandMapStyle) {
+        guard !isRenderingTestMap else { return }
+        isRenderingTestMap = true
+        testMapInfo = "正在下載圖磚並合成…"
+
+        // 先送一筆模擬導航底部卡片資料，並通知手環切換到地圖模式
+        ble.sendNavigationFrame(
+            dir: "right",
+            title: "右轉",
+            dist: "50m",
+            road: "忠孝西路一段",
+            sum: "剩 320m · 4分",
+            vib: 0,
+            keepOn: false,
+            preferredView: "map"
+        )
+
+        Task { @MainActor in
+            let input = BandMapRenderer.shared.makeSampleInput(center: nil, style: style)
+            let output = await BandMapRenderer.shared.render(input: input)
+            isRenderingTestMap = false
+
+            guard let output else {
+                testMapInfo = "地圖合成失敗"
+                return
+            }
+
+            testMapPreview = output.previewImage
+            let kb = String(format: "%.1f", Double(output.jpegData.count) / 1024.0)
+            testMapInfo = "圖磚 \(output.tilesLoaded)/\(output.totalTiles) · JPEG \(kb) KB"
+            ble.sendMapImage(output.jpegData, ext: "jpg", autoSwitchToMap: true)
+        }
     }
 }
