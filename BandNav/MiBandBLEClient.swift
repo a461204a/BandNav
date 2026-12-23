@@ -39,8 +39,20 @@ struct DiscoveredBand: Identifiable, Hashable {
     let isSystemConnected: Bool
 }
 
+struct BandNavigationPayload: Equatable {
+    let dir: String
+    let title: String
+    let dist: String
+    let road: String
+    let sum: String
+    let vib: Int
+    let keepOn: Bool
+}
+
 @MainActor
 final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    static let shared = MiBandBLEClient()
+
     static let serviceFE95 = CBUUID(string: "FE95")
     static let serviceBattery = CBUUID(string: "180F")
     static let serviceDeviceInfo = CBUUID(string: "180A")
@@ -62,6 +74,7 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     @Published var identityMode: MiBandDeviceIdentityMode = .ios
     @Published var lastEvent: String = ""
     @Published var lastAckSummary: String = ""
+    @Published var isNavigationSessionActive = false
 
     private var central: CBCentralManager!
     private var peripheralsById: [UUID: CBPeripheral] = [:]
@@ -79,9 +92,16 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     private var writeQueue: [Data] = []
     private var sentFrames: [UInt8: Data] = [:]
     private var scanStopTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var autoLaunchPending = false
+    private var pendingPayload: BandNavigationPayload?
 
     var installedBandNavApp: MiBandRpkApp? {
         installedApps.first { $0.packageName == Self.bandAppPackageName }
+    }
+
+    var isReadyForBandNavigation: Bool {
+        state == .authenticated
     }
 
     override init() {
@@ -231,7 +251,8 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         dist: String,
         road: String,
         sum: String = "",
-        vib: Int = 0
+        vib: Int = 0,
+        keepOn: Bool = false
     ) {
         guard state == .authenticated else { return }
         let app = installedBandNavApp ?? MiBandRpkApp(packageName: Self.bandAppPackageName, fingerprint: Data(), name: "手環導航")
@@ -244,7 +265,8 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
             "dist": dist,
             "road": road,
             "sum": sum,
-            "vib": vib
+            "vib": vib,
+            "keepOn": keepOn
         ]
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payloadObj, options: []) else {
             log("導航 JSON 編碼失敗")
@@ -272,6 +294,107 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
             MiBandProtocol.encodeRpkMessage(app, payload: jsonData),
             label: "20/8 推送結束導航"
         )
+    }
+
+    func startNavigationSession(autoLaunch: Bool, initialPayload: BandNavigationPayload?) {
+        isNavigationSessionActive = true
+        autoLaunchPending = autoLaunch
+        pendingPayload = initialPayload
+        reconnectTask?.cancel()
+
+        if state == .authenticated {
+            flushNavigationAfterReady()
+            return
+        }
+
+        if !state.isActive {
+            attemptAutoConnect()
+        }
+    }
+
+    @discardableResult
+    func pushNavigationPayload(_ payload: BandNavigationPayload) -> Bool {
+        pendingPayload = payload
+        if state == .authenticated {
+            sendNavigationFrame(
+                dir: payload.dir,
+                title: payload.title,
+                dist: payload.dist,
+                road: payload.road,
+                sum: payload.sum,
+                vib: payload.vib,
+                keepOn: payload.keepOn
+            )
+            return true
+        }
+        if isNavigationSessionActive && !state.isActive {
+            attemptAutoConnect()
+        }
+        return false
+    }
+
+    func endNavigationSession(sendStop: Bool) {
+        isNavigationSessionActive = false
+        autoLaunchPending = false
+        pendingPayload = nil
+        reconnectTask?.cancel()
+        if sendStop && state == .authenticated {
+            sendNavigationStop()
+        }
+    }
+
+    private func attemptAutoConnect() {
+        guard central.state == .poweredOn else { return }
+        guard let savedHex = AuthKeyStore.loadHex(), !savedHex.isEmpty else {
+            log("尚未設定 AuthKey，略過自動連線手環（將由 A 級通知保底）")
+            return
+        }
+        connectAndProbe(authKeyHex: savedHex, peripheralId: nil)
+    }
+
+    private func flushNavigationAfterReady() {
+        guard isNavigationSessionActive, state == .authenticated else { return }
+        if autoLaunchPending {
+            autoLaunchPending = false
+            launchBandNavApp()
+            if let payload = pendingPayload {
+                Task {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard self.isNavigationSessionActive, self.state == .authenticated else { return }
+                    let latest = self.pendingPayload ?? payload
+                    self.sendNavigationFrame(
+                        dir: latest.dir,
+                        title: latest.title,
+                        dist: latest.dist,
+                        road: latest.road,
+                        sum: latest.sum,
+                        vib: latest.vib,
+                        keepOn: latest.keepOn
+                    )
+                }
+            }
+        } else if let payload = pendingPayload {
+            sendNavigationFrame(
+                dir: payload.dir,
+                title: payload.title,
+                dist: payload.dist,
+                road: payload.road,
+                sum: payload.sum,
+                vib: payload.vib,
+                keepOn: payload.keepOn
+            )
+        }
+    }
+
+    private func scheduleReconnectIfNeeded() {
+        guard isNavigationSessionActive else { return }
+        reconnectTask?.cancel()
+        reconnectTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, self.isNavigationSessionActive, !self.state.isActive else { return }
+            self.log("導航期間自動嘗試重連手環…")
+            self.attemptAutoConnect()
+        }
     }
 
     // MARK: - Connection & Handshake Flow
@@ -479,6 +602,9 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
                 let apps = MiBandProtocol.decodeRpkList(rpk)
                 installedApps = apps
                 log("✓ 已安裝快應用：共 \(apps.count) 個")
+                if isNavigationSessionActive {
+                    flushNavigationAfterReady()
+                }
             }
 
         case (MiBandProtocol.cmdRpk, MiBandProtocol.rpkSubtypeLaunched):
@@ -609,6 +735,9 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         bluetoothState = central.state
         if central.state == .poweredOn {
             refreshCandidates()
+            if isNavigationSessionActive && !state.isActive {
+                attemptAutoConnect()
+            }
         }
     }
 
@@ -637,16 +766,21 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         fail("無法連線手環：\(error?.localizedDescription ?? "未知錯誤")")
+        scheduleReconnectIfNeeded()
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        if case .failed = state { return }
+        if case .failed = state {
+            scheduleReconnectIfNeeded()
+            return
+        }
         if let error {
             log("手環已斷線：\(error.localizedDescription)")
         } else {
             log("手環已斷線")
         }
         state = .idle
+        scheduleReconnectIfNeeded()
     }
 
     // MARK: - CBPeripheralDelegate

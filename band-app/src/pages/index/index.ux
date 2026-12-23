@@ -51,12 +51,18 @@ export default {
       return;
     }
     this.applyState(state);
+    if (state.keepOn && this.$app && this.$app.$def && typeof this.$app.$def.setKeepScreenOn === "function") {
+      this.$app.$def.setKeepScreenOn(true);
+    }
     if (state.listeners.indexOf(this._listener) === -1) {
       state.listeners.push(this._listener);
     }
   },
 
   onHide() {
+    if (this.$app && this.$app.$def && typeof this.$app.$def.setKeepScreenOn === "function") {
+      this.$app.$def.setKeepScreenOn(false);
+    }
     const state = this.getSharedState();
     if (state && this._listener) {
       const idx = state.listeners.indexOf(this._listener);

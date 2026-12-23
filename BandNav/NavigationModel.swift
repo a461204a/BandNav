@@ -41,6 +41,21 @@ final class PlaceSearch: NSObject, ObservableObject, MKLocalSearchCompleterDeleg
     }
 }
 
+enum NavigationDeliveryMode: String, CaseIterable, Identifiable {
+    case bandDirect
+    case notificationOnly
+    case both
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .bandDirect: return "B 級：藍牙大箭頭（主力）"
+        case .notificationOnly: return "A 級：系統通知"
+        case .both: return "雙模式：大箭頭＋通知"
+        }
+    }
+}
+
 @MainActor
 final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelegate, AVSpeechSynthesizerDelegate {
     @Published var authorization: CLAuthorizationStatus = .notDetermined
@@ -68,6 +83,10 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
     private var fired: Set<String> = []
     private let speech = AVSpeechSynthesizer()
     private let maxAcceptableAccuracy: CLLocationAccuracy = 30
+
+    private var lastBandManeuverIndex: Int?
+    private var lastBandMeters: Int?
+    private var lastBandPushDate: Date = .distantPast
 
     private let thresholds: [(tag: String, distance: CLLocationDistance, key: String)] = [
         ("turn", 12, "remindTurn"),
@@ -192,7 +211,16 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         }
 
         guard let next else { return }
-        evaluateAlerts(for: next, distance: distanceToManeuver)
+        let alertResult = evaluateAlerts(for: next, distance: distanceToManeuver)
+        if currentDeliveryMode != .notificationOnly {
+            pushLiveBandFrameIfNeeded(
+                for: next,
+                distance: distanceToManeuver,
+                alertVib: alertResult.vib,
+                isTurn: alertResult.isTurn,
+                force: alertResult.triggered
+            )
+        }
     }
 
     func resolve(_ completion: MKLocalSearchCompletion) {
@@ -239,9 +267,12 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         offRouteCount = 0
         lastProgress = 0
         hasValidProgress = false
+        resetBandPushThrottle()
 
+        var initialProgress: CLLocationDistance = 0
         if let location = currentLocation {
             let currentProgress = engine.progress(for: location.coordinate).distanceAlongRoute
+            initialProgress = currentProgress
             lastProgress = currentProgress
             hasValidProgress = true
             markAlreadyPassedThresholds(at: currentProgress)
@@ -258,10 +289,29 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         backgroundSession = CLBackgroundActivitySession()
         manager.startUpdatingLocation()
         NotificationManager.shared.requestPermission()
-        DebugLog.shared.add("開始步行導航")
+
+        if currentDeliveryMode != .notificationOnly {
+            let firstManeuver = engine.nextManeuver(after: initialProgress)
+            let initialDist = firstManeuver.map { max(0, $0.distanceAlongRoute - initialProgress) } ?? remainingDistance
+            let initialPayload = makeBandPayload(
+                for: firstManeuver,
+                distance: initialDist,
+                isTurn: initialDist <= 12,
+                vib: 0
+            )
+            lastBandManeuverIndex = firstManeuver?.index
+            lastBandMeters = Int(max(0, initialDist).rounded())
+            lastBandPushDate = Date()
+            MiBandBLEClient.shared.startNavigationSession(
+                autoLaunch: bandAutoLaunchEnabled,
+                initialPayload: initialPayload
+            )
+        }
+
+        DebugLog.shared.add("開始步行導航（模式：\(currentDeliveryMode.label)）")
     }
 
-    func stop() {
+    func stop(sendBandStop: Bool = true) {
         isNavigating = false
         manager.stopUpdatingLocation()
         manager.allowsBackgroundLocationUpdates = false
@@ -269,7 +319,40 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         backgroundSession?.invalidate()
         backgroundSession = nil
         speech.stopSpeaking(at: .immediate)
+        resetBandPushThrottle()
+        if currentDeliveryMode != .notificationOnly {
+            MiBandBLEClient.shared.endNavigationSession(sendStop: sendBandStop)
+        }
         DebugLog.shared.add("停止導航")
+    }
+
+    private var currentDeliveryMode: NavigationDeliveryMode {
+        let raw = UserDefaults.standard.string(forKey: "deliveryMode") ?? NavigationDeliveryMode.bandDirect.rawValue
+        return NavigationDeliveryMode(rawValue: raw) ?? .bandDirect
+    }
+
+    private var bandAutoLaunchEnabled: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: "bandAutoLaunch") == nil || defaults.bool(forKey: "bandAutoLaunch")
+    }
+
+    private var bandKeepScreenOnEnabled: Bool {
+        UserDefaults.standard.bool(forKey: "bandKeepScreenOn")
+    }
+
+    private func shouldSendSystemNotification() -> Bool {
+        switch currentDeliveryMode {
+        case .notificationOnly, .both:
+            return true
+        case .bandDirect:
+            return !MiBandBLEClient.shared.isReadyForBandNavigation
+        }
+    }
+
+    private func resetBandPushThrottle() {
+        lastBandManeuverIndex = nil
+        lastBandMeters = nil
+        lastBandPushDate = .distantPast
     }
 
     private func install(_ route: MKRoute) {
@@ -278,6 +361,7 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         engine.load(route)
         message = nil
         remainingDistance = route.distance
+        eta = route.expectedTravelTime
         let firstUpcoming = engine.nextManeuver(after: 0)
         nextInstruction = firstUpcoming?.instruction ?? "沿路前進"
         distanceToManeuver = firstUpcoming?.distanceAlongRoute ?? route.distance
@@ -291,8 +375,8 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         }
     }
 
-    private func evaluateAlerts(for next: Maneuver, distance: CLLocationDistance) {
-        guard distance >= 0 else { return }
+    private func evaluateAlerts(for next: Maneuver, distance: CLLocationDistance) -> (vib: Int, isTurn: Bool, triggered: Bool) {
+        guard distance >= 0 else { return (0, false, false) }
         let settings = UserDefaults.standard
 
         // thresholds 已由近到遠排序（12m -> 50m -> 100m），單次定位最多只觸發一則最貼近的提醒
@@ -314,15 +398,116 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
                 let bodyOn = settings.object(forKey: "includeRoadName") == nil || settings.bool(forKey: "includeRoadName")
                 let body = bodyOn ? next.instruction : ""
 
-                NotificationManager.shared.sendNow(title: title, body: body)
+                if shouldSendSystemNotification() {
+                    NotificationManager.shared.sendNow(title: title, body: body)
+                }
                 DebugLog.shared.add("提醒 \(title)\(body.isEmpty ? "" : " / \(body)")")
 
                 if settings.bool(forKey: "voiceAnnouncements") {
                     let spoken = isTurn ? next.instruction : "\(meters)公尺後，\(next.instruction)"
                     speak(spoken)
                 }
+                return (isTurn ? 2 : 1, isTurn, true)
             }
             break
+        }
+        return (0, distance <= 12, false)
+    }
+
+    private func pushLiveBandFrameIfNeeded(
+        for next: Maneuver,
+        distance: CLLocationDistance,
+        alertVib: Int,
+        isTurn: Bool,
+        force: Bool
+    ) {
+        let meters = Int(max(0, distance).rounded())
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastBandPushDate)
+        let maneuverChanged = lastBandManeuverIndex != next.index
+        let stepThreshold = meters <= 50 ? 3 : 5
+        let distanceChangedEnough = lastBandMeters.map { abs($0 - meters) >= stepThreshold } ?? true
+
+        let shouldPush = force
+            || maneuverChanged
+            || (distanceChangedEnough && elapsed >= 1.2)
+            || (elapsed >= 5.0 && lastBandMeters != meters)
+
+        guard shouldPush else { return }
+
+        let payload = makeBandPayload(
+            for: next,
+            distance: distance,
+            isTurn: isTurn,
+            vib: alertVib
+        )
+        MiBandBLEClient.shared.pushNavigationPayload(payload)
+        lastBandManeuverIndex = next.index
+        lastBandMeters = meters
+        lastBandPushDate = now
+    }
+
+    private func makeBandPayload(
+        for maneuver: Maneuver?,
+        distance: CLLocationDistance,
+        isTurn: Bool,
+        vib: Int
+    ) -> BandNavigationPayload {
+        let settings = UserDefaults.standard
+        let bodyOn = settings.object(forKey: "includeRoadName") == nil || settings.bool(forKey: "includeRoadName")
+        let meters = Int(max(0, distance).rounded())
+        let distText = meters >= 1000 ? String(format: "%.1fkm", Double(meters) / 1000.0) : "\(meters)m"
+
+        let remMeters = Int(max(0, remainingDistance).rounded())
+        let remText = remMeters >= 1000 ? String(format: "%.1fkm", Double(remMeters) / 1000.0) : "\(remMeters)m"
+        let etaMin = max(1, Int((eta / 60.0).rounded()))
+        let summary = "剩 \(remText) · \(etaMin)分"
+
+        guard let maneuver else {
+            return BandNavigationPayload(
+                dir: "straight",
+                title: "沿路前進",
+                dist: distText,
+                road: bodyOn ? (destination?.name ?? "") : "",
+                sum: summary,
+                vib: vib,
+                keepOn: bandKeepScreenOnEnabled
+            )
+        }
+
+        let dirKey = bandDirectionKey(for: maneuver.direction)
+        let shortTitle: String
+        if isTurn {
+            switch maneuver.direction {
+            case "到達": shortTitle = "即將到達"
+            case "前方": shortTitle = "前方轉彎"
+            default: shortTitle = "現在\(maneuver.direction)"
+            }
+        } else {
+            shortTitle = maneuver.direction == "前方" ? "直行" : maneuver.direction
+        }
+
+        return BandNavigationPayload(
+            dir: dirKey,
+            title: shortTitle,
+            dist: distText,
+            road: bodyOn ? maneuver.instruction : "",
+            sum: summary,
+            vib: vib,
+            keepOn: bandKeepScreenOnEnabled
+        )
+    }
+
+    private func bandDirectionKey(for direction: String) -> String {
+        switch direction {
+        case "右轉", "靠右": return "right"
+        case "左轉", "靠左": return "left"
+        case "微右轉": return "slight_right"
+        case "微左轉": return "slight_left"
+        case "迴轉": return "uturn"
+        case "進圓環": return "roundabout"
+        case "到達": return "arrive"
+        default: return "straight"
         }
     }
 
@@ -375,8 +560,20 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
                     self.fired.removeAll()
                     self.lastProgress = 0
                     self.hasValidProgress = false
+                    self.resetBandPushThrottle()
                     self.markAlreadyPassedThresholds(at: 0)
-                    NotificationManager.shared.sendNow(title: "重新規劃", body: "走錯了，重新算路")
+
+                    if self.currentDeliveryMode != .notificationOnly {
+                        let next = self.engine.nextManeuver(after: 0)
+                        let dist = next?.distanceAlongRoute ?? newRoute.distance
+                        let payload = self.makeBandPayload(for: next, distance: dist, isTurn: false, vib: 2)
+                        let pushed = MiBandBLEClient.shared.pushNavigationPayload(payload)
+                        if !pushed || self.currentDeliveryMode == .both {
+                            NotificationManager.shared.sendNow(title: "重新規劃", body: "走錯了，重新算路")
+                        }
+                    } else {
+                        NotificationManager.shared.sendNow(title: "重新規劃", body: "走錯了，重新算路")
+                    }
                     DebugLog.shared.add("重新規劃成功")
                 } else {
                     DebugLog.shared.add("重新規劃失敗：\(error?.localizedDescription ?? "無路線")")
@@ -386,9 +583,28 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
     }
 
     private func arrive() {
-        NotificationManager.shared.sendNow(title: "已到達目的地", body: destination?.name ?? "已抵達")
+        let destName = destination?.name ?? "目的地"
+        var sentArriveToBand = false
+
+        if currentDeliveryMode != .notificationOnly {
+            let arrivePayload = BandNavigationPayload(
+                dir: "arrive",
+                title: "已抵達",
+                dist: "",
+                road: destName,
+                sum: "",
+                vib: 2,
+                keepOn: false
+            )
+            sentArriveToBand = MiBandBLEClient.shared.pushNavigationPayload(arrivePayload)
+        }
+
+        if !sentArriveToBand || currentDeliveryMode != .bandDirect {
+            NotificationManager.shared.sendNow(title: "已到達目的地", body: destName)
+        }
+
         DebugLog.shared.add("抵達目的地")
-        stop()
+        stop(sendBandStop: !sentArriveToBand)
     }
 
     private func speak(_ text: String) {

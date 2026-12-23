@@ -16,6 +16,8 @@ struct RootView: View {
 
 struct NavigationTab: View {
     @StateObject private var model = NavigationModel()
+    @ObservedObject private var ble = MiBandBLEClient.shared
+    @AppStorage("deliveryMode") private var deliveryModeRaw = NavigationDeliveryMode.bandDirect.rawValue
     @State private var query = ""
     @State private var selectedQuery = ""
     @FocusState private var searchFocused: Bool
@@ -163,7 +165,9 @@ struct NavigationTab: View {
     }
 
     private var activeView: some View {
-        VStack(spacing: 24) {
+        VStack(spacing: 20) {
+            bandStatusBar
+                .padding(.horizontal)
             Spacer()
             Image(systemName: maneuverSymbol)
                 .font(.system(size: 50))
@@ -172,6 +176,7 @@ struct NavigationTab: View {
                 .font(.largeTitle.bold())
                 .multilineTextAlignment(.center)
                 .minimumScaleFactor(0.65)
+                .padding(.horizontal)
             Text(distanceText(model.distanceToManeuver))
                 .font(.system(size: 40, weight: .semibold, design: .rounded))
             Text("到下一個路口")
@@ -200,6 +205,36 @@ struct NavigationTab: View {
             .padding()
         }
         .padding(.top)
+    }
+
+    private var bandStatusBar: some View {
+        let mode = NavigationDeliveryMode(rawValue: deliveryModeRaw) ?? .bandDirect
+        return HStack(spacing: 8) {
+            if mode == .notificationOnly {
+                Image(systemName: "bell.badge.fill").foregroundStyle(.blue)
+                Text("A 級模式：系統通知轉發")
+                    .font(.caption.bold())
+                Spacer()
+            } else if ble.isReadyForBandNavigation {
+                Image(systemName: "applewatch.radiowaves.left.and.right").foregroundStyle(.green)
+                Text("手環直連中（B 級大箭頭）")
+                    .font(.caption.bold())
+                Spacer()
+                Button("喚醒手環頁") {
+                    ble.launchBandNavApp()
+                }
+                .font(.caption.bold())
+                .buttonStyle(.bordered)
+            } else {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("手環連線中（暫用通知保底）")
+                    .font(.caption.bold())
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var hasLocationPermission: Bool {
@@ -234,6 +269,9 @@ struct NavigationTab: View {
 }
 
 struct SettingsTab: View {
+    @AppStorage("deliveryMode") private var deliveryModeRaw = NavigationDeliveryMode.bandDirect.rawValue
+    @AppStorage("bandAutoLaunch") private var bandAutoLaunch = true
+    @AppStorage("bandKeepScreenOn") private var bandKeepScreenOn = false
     @AppStorage("includeRoadName") private var includeRoadName = true
     @AppStorage("voiceAnnouncements") private var voiceAnnouncements = false
     @AppStorage("remind100") private var remind100 = true
@@ -243,17 +281,26 @@ struct SettingsTab: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("通知內容") {
-                    Toggle("通知內包含道路名稱／完整指示", isOn: $includeRoadName)
+                Section("手環顯示模式（B 級完全版）") {
+                    Picker("導航輸出模式", selection: $deliveryModeRaw) {
+                        ForEach(NavigationDeliveryMode.allCases) { mode in
+                            Text(mode.label).tag(mode.rawValue)
+                        }
+                    }
+                    Toggle("開始導航自動喚醒手環頁", isOn: $bandAutoLaunch)
+                    Toggle("導航期間手環螢幕常亮", isOn: $bandKeepScreenOn)
+                }
+                Section("顯示與播報內容") {
+                    Toggle("包含道路名稱／完整指示", isOn: $includeRoadName)
                     Toggle("語音播報（繁體中文）", isOn: $voiceAnnouncements)
                 }
-                Section("提醒距離") {
-                    Toggle("100 公尺前", isOn: $remind100)
-                    Toggle("50 公尺前", isOn: $remind50)
-                    Toggle("轉彎時（12 公尺內）", isOn: $remindTurn)
+                Section("震動／提醒距離") {
+                    Toggle("100 公尺前（短震）", isOn: $remind100)
+                    Toggle("50 公尺前（短震）", isOn: $remind50)
+                    Toggle("轉彎時 12 公尺內（長震）", isOn: $remindTurn)
                 }
                 Section {
-                    Text("已實測小米手環 11 可完整顯示多行路名，故預設開啟；標題會加上方向符號（如 → 右轉 50m）。")
+                    Text("B 級模式下手環即時顯示滿版大箭頭與剩餘距離（手環若暫時斷線會自動降級以 A 級通知保底）。「手環螢幕常亮」預設關閉以省電，震動時抬腕亮屏即可看到最新大箭頭。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

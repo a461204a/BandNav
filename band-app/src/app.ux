@@ -13,13 +13,14 @@ const ICON_MAP = {
 
 function createNavState() {
   return {
-    status: "idle", // idle | navigating | arrived
+    status: "idle",
     dir: "idle",
     iconSrc: ICON_MAP.idle,
     title: "等待導航",
     distanceText: "",
     road: "請從 iPhone 開始導航",
     summary: "",
+    keepOn: false,
     seq: 0,
     inboundCount: 0,
     readyState: "檢查中",
@@ -37,13 +38,36 @@ function notifyListeners(state) {
   }
 }
 
+function applyKeepScreenOn(brightness, enabled) {
+  if (!brightness || typeof brightness.setKeepScreenOn !== "function") {
+    return;
+  }
+  try {
+    brightness.setKeepScreenOn({ keepScreenOn: !!enabled });
+  } catch (e) {}
+}
+
 export default {
   navState: null,
   connect: null,
+  brightness: null,
+
+  setKeepScreenOn(enabled) {
+    if (this.navState) {
+      this.navState.keepOn = !!enabled;
+    }
+    applyKeepScreenOn(this.brightness, !!enabled);
+  },
 
   onCreate() {
     const state = createNavState();
     this.navState = state;
+
+    try {
+      this.brightness = require("@system.brightness");
+    } catch (e) {
+      this.brightness = null;
+    }
 
     try {
       const interconnect = require("@system.interconnect");
@@ -60,6 +84,7 @@ export default {
       conn.onclose = () => {
         state.readyState = "已斷開";
         state.lastEvent = "通道已關閉";
+        applyKeepScreenOn(this.brightness, false);
         notifyListeners(state);
       };
 
@@ -86,11 +111,13 @@ export default {
             state.status = "idle";
             state.dir = "idle";
             state.iconSrc = ICON_MAP.idle;
-            state.title = "導航已結束";
+            state.title = "導航結束";
             state.distanceText = "";
-            state.road = "等待下一次導航";
+            state.road = "等待下次導航";
             state.summary = "";
+            state.keepOn = false;
             state.lastEvent = "收到停止指令";
+            applyKeepScreenOn(this.brightness, false);
           } else {
             const dir = typeof msg.dir === "string" && ICON_MAP[msg.dir] ? msg.dir : "straight";
             state.status = dir === "arrive" ? "arrived" : "navigating";
@@ -103,6 +130,12 @@ export default {
             state.seq = typeof msg.seq === "number" ? msg.seq : state.seq + 1;
             state.lastEvent = "幀 #" + state.seq + " (" + dir + ")";
 
+            const keepOn = dir === "arrive" ? false : !!msg.keepOn;
+            if (state.keepOn !== keepOn) {
+              state.keepOn = keepOn;
+              applyKeepScreenOn(this.brightness, keepOn);
+            }
+
             if (msg.vib === 1 || msg.vib === 2) {
               try {
                 vibrator.vibrate({ mode: msg.vib === 2 ? "long" : "short" });
@@ -112,7 +145,6 @@ export default {
 
           notifyListeners(state);
 
-          // 回傳簡短 ACK 給 iPhone 驗證雙向通道與延遲
           try {
             conn.send({
               data: JSON.stringify({

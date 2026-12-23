@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct BandTab: View {
-    @StateObject private var ble = MiBandBLEClient()
+    @ObservedObject private var ble = MiBandBLEClient.shared
     @State private var authKeyInput = ""
     @State private var savedKeyMask = ""
     @State private var importMessage: String?
