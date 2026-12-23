@@ -1,0 +1,190 @@
+<template>
+  <div class="page">
+    <image class="nav-icon" src="{{ iconSrc }}"></image>
+    <text class="title" onlongpress="toggleDebug">{{ title }}</text>
+    <text class="distance-short" if="{{ showShortDist }}">{{ distanceText }}</text>
+    <text class="distance-long" if="{{ showLongDist }}">{{ distanceText }}</text>
+    <text class="road" if="{{ showRoad }}">{{ road }}</text>
+    <text class="summary" if="{{ showSummary }}">{{ summary }}</text>
+    <div class="diag" if="{{ debugVisible }}">
+      <text class="diag-line">連線 {{ readyState }}</text>
+      <text class="diag-line">已收 {{ inboundCount }} 幀</text>
+      <text class="diag-line">{{ lastEvent }}</text>
+    </div>
+  </div>
+</template>
+
+<script>
+function setIfChanged(page, key, value) {
+  if (page[key] !== value) {
+    page[key] = value;
+  }
+}
+
+export default {
+  data: {
+    iconSrc: "/common/icons/idle.png",
+    title: "等待導航",
+    distanceText: "",
+    showShortDist: false,
+    showLongDist: false,
+    road: "請從 iPhone 開始導航",
+    showRoad: true,
+    summary: "",
+    showSummary: false,
+    debugVisible: false,
+    readyState: "檢查中",
+    inboundCount: 0,
+    lastEvent: "已啟動"
+  },
+
+  onInit() {
+    this._listener = (state) => {
+      this.applyState(state);
+    };
+  },
+
+  onShow() {
+    const state = this.getSharedState();
+    if (!state) {
+      setIfChanged(this, "title", "初始化失敗");
+      return;
+    }
+    this.applyState(state);
+    if (state.keepOn && this.$app && this.$app.$def && typeof this.$app.$def.setKeepScreenOn === "function") {
+      this.$app.$def.setKeepScreenOn(true);
+    }
+    if (state.listeners.indexOf(this._listener) === -1) {
+      state.listeners.push(this._listener);
+    }
+  },
+
+  onHide() {
+    if (this.$app && this.$app.$def && typeof this.$app.$def.setKeepScreenOn === "function") {
+      this.$app.$def.setKeepScreenOn(false);
+    }
+    const state = this.getSharedState();
+    if (state && this._listener) {
+      const idx = state.listeners.indexOf(this._listener);
+      if (idx !== -1) {
+        state.listeners.splice(idx, 1);
+      }
+    }
+  },
+
+  onDestroy() {
+    this.onHide();
+  },
+
+  toggleDebug() {
+    this.debugVisible = !this.debugVisible;
+  },
+
+  getSharedState() {
+    const def = this.$app && this.$app.$def;
+    return def && def.navState ? def.navState : null;
+  },
+
+  applyState(state) {
+    setIfChanged(this, "iconSrc", state.iconSrc);
+    setIfChanged(this, "title", state.title);
+
+    const dist = state.distanceText || "";
+    setIfChanged(this, "distanceText", dist);
+    const hasDist = dist.length > 0;
+    const isShort = hasDist && dist.length <= 4;
+    setIfChanged(this, "showShortDist", isShort);
+    setIfChanged(this, "showLongDist", hasDist && !isShort);
+
+    const road = state.road || "";
+    setIfChanged(this, "road", road);
+    setIfChanged(this, "showRoad", road.length > 0);
+
+    const sum = state.summary || "";
+    setIfChanged(this, "summary", sum);
+    setIfChanged(this, "showSummary", sum.length > 0);
+
+    setIfChanged(this, "readyState", state.readyState);
+    setIfChanged(this, "inboundCount", state.inboundCount);
+    setIfChanged(this, "lastEvent", state.lastEvent);
+  }
+};
+</script>
+
+<style>
+.page {
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  background-color: #000000;
+  width: 212px;
+  height: 520px;
+  padding-left: 10px;
+  padding-right: 10px;
+}
+
+.nav-icon {
+  width: 154px;
+  height: 154px;
+  margin-bottom: 10px;
+}
+
+.title {
+  font-size: 40px;
+  font-weight: bold;
+  color: #00ff99;
+  text-align: center;
+  width: 100%;
+  margin-bottom: 6px;
+}
+
+.distance-short {
+  font-size: 64px;
+  font-weight: bold;
+  color: #ffffff;
+  text-align: center;
+  width: 100%;
+  margin-bottom: 8px;
+}
+
+.distance-long {
+  font-size: 48px;
+  font-weight: bold;
+  color: #ffffff;
+  text-align: center;
+  width: 100%;
+  margin-bottom: 8px;
+}
+
+.road {
+  font-size: 28px;
+  font-weight: bold;
+  color: #33d6ff;
+  text-align: center;
+  width: 100%;
+  lines: 2;
+  text-overflow: ellipsis;
+  margin-bottom: 10px;
+}
+
+.summary {
+  font-size: 22px;
+  color: #b0bec5;
+  text-align: center;
+  width: 100%;
+}
+
+.diag {
+  flex-direction: column;
+  align-items: center;
+  margin-top: 12px;
+  width: 100%;
+}
+
+.diag-line {
+  font-size: 16px;
+  color: #78909c;
+  text-align: center;
+  width: 100%;
+}
+</style>

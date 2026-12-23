@@ -1,0 +1,181 @@
+<script>
+const ICON_MAP = {
+  straight: "/common/icons/straight.png",
+  left: "/common/icons/left.png",
+  right: "/common/icons/right.png",
+  slight_left: "/common/icons/slight_left.png",
+  slight_right: "/common/icons/slight_right.png",
+  uturn: "/common/icons/uturn.png",
+  roundabout: "/common/icons/roundabout.png",
+  arrive: "/common/icons/arrive.png",
+  idle: "/common/icons/idle.png"
+};
+
+function createNavState() {
+  return {
+    status: "idle",
+    dir: "idle",
+    iconSrc: ICON_MAP.idle,
+    title: "等待導航",
+    distanceText: "",
+    road: "請從 iPhone 開始導航",
+    summary: "",
+    keepOn: false,
+    seq: 0,
+    inboundCount: 0,
+    readyState: "檢查中",
+    lastEvent: "已啟動",
+    lastUpdatedAt: 0,
+    listeners: []
+  };
+}
+
+function notifyListeners(state) {
+  for (let i = 0; i < state.listeners.length; i++) {
+    try {
+      state.listeners[i](state);
+    } catch (e) {}
+  }
+}
+
+function applyKeepScreenOn(brightness, enabled) {
+  if (!brightness || typeof brightness.setKeepScreenOn !== "function") {
+    return;
+  }
+  try {
+    brightness.setKeepScreenOn({ keepScreenOn: !!enabled });
+  } catch (e) {}
+}
+
+export default {
+  navState: null,
+  connect: null,
+  brightness: null,
+
+  setKeepScreenOn(enabled) {
+    if (this.navState) {
+      this.navState.keepOn = !!enabled;
+    }
+    applyKeepScreenOn(this.brightness, !!enabled);
+  },
+
+  onCreate() {
+    const state = createNavState();
+    this.navState = state;
+
+    try {
+      this.brightness = require("@system.brightness");
+    } catch (e) {
+      this.brightness = null;
+    }
+
+    try {
+      const interconnect = require("@system.interconnect");
+      const vibrator = require("@system.vibrator");
+      const conn = interconnect.instance();
+      this.connect = conn;
+
+      conn.onopen = () => {
+        state.readyState = "已連線";
+        state.lastEvent = "通道已開啟";
+        notifyListeners(state);
+      };
+
+      conn.onclose = () => {
+        state.readyState = "已斷開";
+        state.lastEvent = "通道已關閉";
+        applyKeepScreenOn(this.brightness, false);
+        notifyListeners(state);
+      };
+
+      conn.onerror = (err) => {
+        state.lastEvent = "錯誤:" + (err && err.code !== undefined ? err.code : "?");
+        notifyListeners(state);
+      };
+
+      conn.onmessage = (event) => {
+        try {
+          const raw = event && event.data !== undefined ? event.data : event;
+          const msg = typeof raw === "string" ? JSON.parse(raw) : raw;
+          if (!msg || typeof msg !== "object") {
+            state.lastEvent = "格式無效";
+            notifyListeners(state);
+            return;
+          }
+
+          state.inboundCount += 1;
+          state.lastUpdatedAt = Date.now();
+          state.readyState = "已連線";
+
+          if (msg.type === "stop") {
+            state.status = "idle";
+            state.dir = "idle";
+            state.iconSrc = ICON_MAP.idle;
+            state.title = "導航結束";
+            state.distanceText = "";
+            state.road = "等待下次導航";
+            state.summary = "";
+            state.keepOn = false;
+            state.lastEvent = "收到停止指令";
+            applyKeepScreenOn(this.brightness, false);
+          } else {
+            const dir = typeof msg.dir === "string" && ICON_MAP[msg.dir] ? msg.dir : "straight";
+            state.status = dir === "arrive" ? "arrived" : "navigating";
+            state.dir = dir;
+            state.iconSrc = ICON_MAP[dir];
+            state.title = typeof msg.title === "string" && msg.title.length > 0 ? msg.title : "前進";
+            state.distanceText = typeof msg.dist === "string" ? msg.dist : "";
+            state.road = typeof msg.road === "string" ? msg.road : "";
+            state.summary = typeof msg.sum === "string" ? msg.sum : "";
+            state.seq = typeof msg.seq === "number" ? msg.seq : state.seq + 1;
+            state.lastEvent = "幀 #" + state.seq + " (" + dir + ")";
+
+            const keepOn = dir === "arrive" ? false : !!msg.keepOn;
+            if (state.keepOn !== keepOn) {
+              state.keepOn = keepOn;
+              applyKeepScreenOn(this.brightness, keepOn);
+            }
+
+            if (msg.vib === 1 || msg.vib === 2) {
+              try {
+                vibrator.vibrate({ mode: msg.vib === 2 ? "long" : "short" });
+              } catch (ve) {}
+            }
+          }
+
+          notifyListeners(state);
+
+          try {
+            conn.send({
+              data: JSON.stringify({
+                type: "ack",
+                seq: typeof msg.seq === "number" ? msg.seq : state.seq,
+                ok: true
+              })
+            });
+          } catch (se) {}
+        } catch (err) {
+          state.lastEvent = "解析失敗";
+          notifyListeners(state);
+        }
+      };
+
+      if (typeof conn.getReadyState === "function") {
+        conn.getReadyState({
+          success(res) {
+            const s = res && res.status !== undefined ? res.status : res;
+            state.readyState = s === 1 ? "已連線" : s === 2 ? "未連線" : "狀態:" + s;
+            notifyListeners(state);
+          },
+          fail() {
+            state.readyState = "狀態未知";
+            notifyListeners(state);
+          }
+        });
+      }
+    } catch (err) {
+      state.lastEvent = "初始化異常";
+    }
+  }
+};
+</script>

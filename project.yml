@@ -21,9 +21,11 @@ targets:
         UILaunchScreen: {}
         NSLocationWhenInUseUsageDescription: 手環導航需要在使用期間取得位置，以規劃並追蹤步行路線。
         NSLocationAlwaysAndWhenInUseUsageDescription: 手環導航需要在鎖屏與背景期間持續追蹤步行位置，以便準時發送轉彎提醒。
+        NSBluetoothAlwaysUsageDescription: 手環導航需要藍牙權限，以直接連線小米手環 11 並推送導航畫面。
         UIBackgroundModes:
           - location
           - audio
+          - bluetooth-central
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.dadi.bandnav
       PRODUCT_NAME: BandNav
@@ -31,6 +33,9 @@ targets:
       IPHONEOS_DEPLOYMENT_TARGET: "17.0"
       TARGETED_DEVICE_FAMILY: "1"
       CODE_SIGN_STYLE: Automatic
+      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - sdk: libsqlite3.tbd
 
 schemes:
   BandNav:
