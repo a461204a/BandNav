@@ -11,22 +11,15 @@ enum BandMapStyle: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .voyagerLight: return "明亮街道（類似 Apple／Google 地圖）"
+        case .voyagerLight: return "明亮街道（台灣電子地圖／OSM）"
         case .darkMatter: return "深色 OLED（夜間省電）"
-        }
-    }
-
-    var cartoStylePath: String {
-        switch self {
-        case .voyagerLight: return "rastertiles/voyager"
-        case .darkMatter: return "dark_all"
         }
     }
 
     var backgroundColor: UIColor {
         switch self {
-        case .voyagerLight: return UIColor(red: 0.93, green: 0.91, blue: 0.87, alpha: 1.0)
-        case .darkMatter: return UIColor(red: 0.08, green: 0.11, blue: 0.16, alpha: 1.0)
+        case .voyagerLight: return UIColor(red: 0.94, green: 0.93, blue: 0.90, alpha: 1.0)
+        case .darkMatter: return UIColor(red: 0.08, green: 0.10, blue: 0.14, alpha: 1.0)
         }
     }
 
@@ -62,7 +55,7 @@ final class BandMapRenderer {
     private let tileSize: CGFloat = 256
     private let canvasWidth: CGFloat = 176
     private let canvasHeight: CGFloat = 384
-    private let maxTargetBytes = 10_500
+    private let maxTargetBytes = 12_500
 
     private let memoryCache = NSCache<NSString, UIImage>()
     private let session: URLSession
@@ -71,15 +64,19 @@ final class BandMapRenderer {
     private init() {
         memoryCache.countLimit = 80
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 2.8
-        config.timeoutIntervalForResource = 5.0
+        config.timeoutIntervalForRequest = 3.5
+        config.timeoutIntervalForResource = 6.0
         config.httpAdditionalHeaders = [
-            "User-Agent": "BandNav-iOS/1.0 (Personal Walking Navigation)"
+            "User-Agent": "BandNav-iOS/1.0 (+https://github.com/a461204a/BandNav)"
         ]
         session = URLSession(configuration: config)
 
         if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            let dir = caches.appendingPathComponent("BandMapTiles", isDirectory: true)
+            // 清除舊版 CartoDB 浮水印圖磚快取，改用獨立的 v2 快取資料夾
+            let legacyDir = caches.appendingPathComponent("BandMapTiles", isDirectory: true)
+            try? FileManager.default.removeItem(at: legacyDir)
+
+            let dir = caches.appendingPathComponent("BandMapTilesV2", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             diskCacheURL = dir
         } else {
@@ -93,6 +90,7 @@ final class BandMapRenderer {
         let centerTileX = Int(floor(userWorld.x / Double(tileSize)))
         let centerTileY = Int(floor(userWorld.y / Double(tileSize)))
         let maxTile = (1 << zoom) - 1
+        let preferTaiwanNLSC = Self.isInTaiwanRegion(input.userCoordinate)
 
         var neededTiles: [(x: Int, y: Int)] = []
         for dy in -1...1 {
@@ -111,7 +109,13 @@ final class BandMapRenderer {
             for tile in neededTiles {
                 group.addTask { [weak self] in
                     guard let self else { return (tile.x, tile.y, nil) }
-                    let img = await self.fetchTile(z: self.zoom, x: tile.x, y: tile.y, style: input.style)
+                    let img = await self.fetchTile(
+                        z: self.zoom,
+                        x: tile.x,
+                        y: tile.y,
+                        style: input.style,
+                        preferTaiwanNLSC: preferTaiwanNLSC
+                    )
                     return (tile.x, tile.y, img)
                 }
             }
@@ -176,7 +180,7 @@ final class BandMapRenderer {
 
                 if split >= 1 {
                     let walkedPoints = Array(worldPoints[0...split])
-                    drawPolyline(walkedPoints, in: ctx, color: UIColor(white: 1.0, alpha: 0.8), width: 9.0)
+                    drawPolyline(walkedPoints, in: ctx, color: UIColor(white: 1.0, alpha: 0.85), width: 9.0)
                     drawPolyline(walkedPoints, in: ctx, color: UIColor(red: 0.55, green: 0.64, blue: 0.72, alpha: 0.9), width: 5.0)
                 }
 
@@ -217,8 +221,8 @@ final class BandMapRenderer {
             // 6. 螢幕固定座標：繪製使用者方向藍箭頭（永遠指向上方）
             drawUserNavigationArrow(in: ctx, center: CGPoint(x: anchorX, y: anchorY))
 
-            // 7. 右上角迷你指北針
-            drawCompassNorth(in: ctx, center: CGPoint(x: canvasWidth - 22, y: 52), headingRad: headingRad)
+            // 7. 右上角迷你指北針（內縮避開手環圓角邊框）
+            drawCompassNorth(in: ctx, center: CGPoint(x: canvasWidth - 26, y: 48), headingRad: headingRad)
         }
 
         guard let jpegData = compressAdaptiveJPEG(image) else {
@@ -256,46 +260,117 @@ final class BandMapRenderer {
 
     // MARK: - Tile Fetching & Caching
 
-    private func fetchTile(z: Int, x: Int, y: Int, style: BandMapStyle) async -> UIImage? {
-        let cacheKey = "\(style.rawValue)_\(z)_\(x)_\(y)"
-        if let cached = memoryCache.object(forKey: cacheKey as NSString) {
+    private func fetchTile(z: Int, x: Int, y: Int, style: BandMapStyle, preferTaiwanNLSC: Bool) async -> UIImage? {
+        let styledKey = "\(style.rawValue)_\(z)_\(x)_\(y)"
+        if let cached = memoryCache.object(forKey: styledKey as NSString) {
             return cached
         }
 
-        if let diskURL = diskCacheURL?.appendingPathComponent("\(cacheKey).png"),
+        let baseKey = "base_\(z)_\(x)_\(y)"
+        var baseImage: UIImage? = memoryCache.object(forKey: baseKey as NSString)
+
+        if baseImage == nil,
+           let diskURL = diskCacheURL?.appendingPathComponent("\(baseKey).png"),
            let data = try? Data(contentsOf: diskURL),
            let img = UIImage(data: data) {
-            memoryCache.setObject(img, forKey: cacheKey as NSString)
-            return img
+            baseImage = img
+            memoryCache.setObject(img, forKey: baseKey as NSString)
         }
 
-        let subdomains = ["a", "b", "c", "d"]
-        let sub = subdomains[(x + y) % subdomains.count]
-        let candidateURLs: [String] = [
-            "https://\(sub).basemaps.cartocdn.com/\(style.cartoStylePath)/\(z)/\(x)/\(y).png",
-            "https://tile.openstreetmap.org/\(z)/\(x)/\(y).png"
-        ]
+        if baseImage == nil {
+            // 免 API Key 圖源：台灣地區優先使用國土測繪中心臺灣通用電子地圖（EMAP，繁中路名最完整），失敗或海外自動降級 OpenStreetMap
+            var candidateURLs: [String] = []
+            if preferTaiwanNLSC {
+                candidateURLs.append("https://wmts.nlsc.gov.tw/wmts/EMAP/default/GoogleMapsCompatible/\(z)/\(y)/\(x)")
+            }
+            candidateURLs.append("https://tile.openstreetmap.org/\(z)/\(x)/\(y).png")
 
-        for urlString in candidateURLs {
-            guard let url = URL(string: urlString) else { continue }
-            do {
-                let (data, response) = try await session.data(from: url)
-                guard let http = response as? HTTPURLResponse,
-                      (200...299).contains(http.statusCode),
-                      let img = UIImage(data: data)
-                else {
+            for urlString in candidateURLs {
+                guard let url = URL(string: urlString) else { continue }
+                do {
+                    let (data, response) = try await session.data(from: url)
+                    guard let http = response as? HTTPURLResponse,
+                          (200...299).contains(http.statusCode),
+                          let img = UIImage(data: data)
+                    else {
+                        continue
+                    }
+                    baseImage = img
+                    memoryCache.setObject(img, forKey: baseKey as NSString)
+                    if let diskURL = diskCacheURL?.appendingPathComponent("\(baseKey).png") {
+                        try? data.write(to: diskURL, options: .atomic)
+                    }
+                    break
+                } catch {
                     continue
                 }
-                memoryCache.setObject(img, forKey: cacheKey as NSString)
-                if let diskURL = diskCacheURL?.appendingPathComponent("\(cacheKey).png") {
-                    try? data.write(to: diskURL, options: .atomic)
-                }
-                return img
-            } catch {
-                continue
             }
         }
-        return nil
+
+        guard let baseImage else { return nil }
+        let finalImage: UIImage
+        if style == .darkMatter {
+            finalImage = Self.convertTileToNightMode(baseImage) ?? baseImage
+        } else {
+            finalImage = baseImage
+        }
+        memoryCache.setObject(finalImage, forKey: styledKey as NSString)
+        return finalImage
+    }
+
+    /// 純 CPU HSL 明度反轉（保留原始色相：公園變深綠、河流變深藍、道路變深灰高對比、路名變亮白），鎖屏背景下安全執行
+    private static func convertTileToNightMode(_ image: UIImage) -> UIImage? {
+        guard let cg = image.cgImage else { return nil }
+        let width = cg.width
+        let height = cg.height
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var i = 0
+        let count = pixels.count
+        while i < count {
+            let r = Int(pixels[i])
+            let g = Int(pixels[i + 1])
+            let b = Int(pixels[i + 2])
+
+            // HSL 明度反轉：L' = 255 - L，維持色相與彩度
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let delta = 255 - maxC - minC
+
+            // 略微壓低背景亮度並提升文字／道路對比，更適合 OLED 手環
+            let nr = ((r + delta) * 90) / 100
+            let ng = ((g + delta) * 92) / 100
+            let nb = min(255, ((b + delta) * 98) / 100 + 6)
+
+            pixels[i] = UInt8(min(255, max(0, nr)))
+            pixels[i + 1] = UInt8(min(255, max(0, ng)))
+            pixels[i + 2] = UInt8(min(255, max(0, nb)))
+            i += 4
+        }
+
+        guard let outCG = ctx.makeImage() else { return nil }
+        return UIImage(cgImage: outCG)
+    }
+
+    private static func isInTaiwanRegion(_ coord: CLLocationCoordinate2D) -> Bool {
+        coord.latitude >= 21.5 && coord.latitude <= 26.5 && coord.longitude >= 118.0 && coord.longitude <= 123.0
     }
 
     // MARK: - Drawing Helpers
@@ -388,7 +463,7 @@ final class BandMapRenderer {
     }
 
     private func compressAdaptiveJPEG(_ image: UIImage) -> Data? {
-        let qualities: [CGFloat] = [0.54, 0.44, 0.34, 0.25]
+        let qualities: [CGFloat] = [0.58, 0.48, 0.38, 0.28]
         var lastData: Data?
         for q in qualities {
             guard let data = image.jpegData(compressionQuality: q) else { continue }
