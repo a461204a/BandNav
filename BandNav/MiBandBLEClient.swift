@@ -76,6 +76,8 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     private var navSeq: Int = 0
     private var lastNavSendDate: Date?
     private let decoder = MiBandV2StreamDecoder()
+    private var writeQueue: [Data] = []
+    private var sentFrames: [UInt8: Data] = [:]
     private var scanStopTask: Task<Void, Never>?
 
     var installedBandNavApp: MiBandRpkApp? {
@@ -293,11 +295,14 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         encryptedBatteryLevel = nil
         deviceInfo = nil
         installedApps = []
+        lastAckSummary = ""
         rxChar = nil
         txChar = nil
         sessionKeys = nil
         appNonce = nil
         txSeq = 0
+        writeQueue.removeAll()
+        sentFrames.removeAll()
         decoder.reset()
     }
 
@@ -308,7 +313,7 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     }
 
     private func writeFrame(_ frame: Data, label: String) {
-        guard let peripheral = activePeripheral, let txChar else {
+        guard let peripheral = activePeripheral, txChar != nil else {
             log("寫入略過（缺少 TX 特徵）：\(label)")
             return
         }
@@ -316,23 +321,33 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         var offset = 0
         while offset < frame.count {
             let end = min(frame.count, offset + mtu)
-            let chunk = frame.subdata(in: offset..<end)
-            peripheral.writeValue(chunk, for: txChar, type: .withoutResponse)
+            writeQueue.append(frame.subdata(in: offset..<end))
             offset = end
         }
+        pumpWriteQueue()
         log("→ \(label)（\(frame.count)B）")
+    }
+
+    private func pumpWriteQueue() {
+        guard let peripheral = activePeripheral, let txChar else { return }
+        while !writeQueue.isEmpty && peripheral.canSendWriteWithoutResponse {
+            let chunk = writeQueue.removeFirst()
+            peripheral.writeValue(chunk, for: txChar, type: .withoutResponse)
+        }
     }
 
     private func sendPlainCommand(_ command: Data, label: String) {
         do {
+            let seq = nextSeq()
             let frame = try MiBandV2Framing.encodeDataFrame(
-                seq: nextSeq(),
+                seq: seq,
                 channel: .protobuf,
                 body: command,
                 keys: nil,
                 encrypted: false
             )
-            writeFrame(frame, label: label)
+            sentFrames[seq] = frame
+            writeFrame(frame, label: "\(label) [seq=\(seq)]")
         } catch {
             fail("封裝明文指令失敗：\(error.localizedDescription)")
         }
@@ -340,14 +355,16 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
 
     private func sendEncryptedCommand(_ command: Data, label: String) {
         do {
+            let seq = nextSeq()
             let frame = try MiBandV2Framing.encodeDataFrame(
-                seq: nextSeq(),
+                seq: seq,
                 channel: .protobuf,
                 body: command,
                 keys: sessionKeys,
                 encrypted: true
             )
-            writeFrame(frame, label: label)
+            sentFrames[seq] = frame
+            writeFrame(frame, label: "\(label) [seq=\(seq)]")
         } catch {
             fail("封裝加密指令失敗：\(error.localizedDescription)")
         }
@@ -358,7 +375,18 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         case .ack:
             return
         case .nack:
-            log("← 收到 NACK seq=\(frame.seq)")
+            let pending = txSeq &- frame.seq
+            if pending > 0 && pending <= 32 {
+                log("← 收到 NACK seq=\(frame.seq)，重傳 \(pending) 筆")
+                for offset in 0..<pending {
+                    let s = frame.seq &+ offset
+                    if let cached = sentFrames[s] {
+                        writeFrame(cached, label: "重傳 seq=\(s)")
+                    }
+                }
+            } else {
+                log("← 收到 NACK seq=\(frame.seq)")
+            }
             return
         case .sessionConfig:
             log("← 收到 SessionConfig 回應（\(frame.payload.count)B）")
@@ -681,8 +709,13 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         }
         guard characteristic.uuid == Self.charV2RX, characteristic.isNotifying else { return }
         state = .sessionConfig
-        let configFrame = MiBandV2Framing.encodeSessionConfigStart(seq: nextSeq())
+        txSeq = 0
+        let configFrame = MiBandV2Framing.encodeSessionConfigStart(seq: 0)
         writeFrame(configFrame, label: "SessionConfig START")
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        pumpWriteQueue()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
