@@ -1,0 +1,626 @@
+import Combine
+import CoreBluetooth
+import Foundation
+
+enum MiBandConnectionState: Equatable {
+    case idle
+    case scanning
+    case connecting
+    case discovering
+    case sessionConfig
+    case authenticating
+    case authenticated
+    case failed(String)
+
+    var label: String {
+        switch self {
+        case .idle: return "未連線"
+        case .scanning: return "正在搜尋手環…"
+        case .connecting: return "正在建立藍牙連線…"
+        case .discovering: return "正在探索 FE95 服務…"
+        case .sessionConfig: return "正在協商 V2 Session…"
+        case .authenticating: return "正在進行加密握手…"
+        case .authenticated: return "已通過加密認證"
+        case .failed(let reason): return "失敗：\(reason)"
+        }
+    }
+
+    var isActive: Bool {
+        switch self {
+        case .idle, .failed: return false
+        default: return true
+        }
+    }
+}
+
+struct DiscoveredBand: Identifiable, Hashable {
+    let id: UUID
+    let name: String
+    let isSystemConnected: Bool
+}
+
+@MainActor
+final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    static let serviceFE95 = CBUUID(string: "FE95")
+    static let serviceBattery = CBUUID(string: "180F")
+    static let serviceDeviceInfo = CBUUID(string: "180A")
+
+    static let charV2RX = CBUUID(string: "005E")
+    static let charV2TX = CBUUID(string: "005F")
+    static let charStdBattery = CBUUID(string: "2A19")
+
+    @Published var bluetoothState: CBManagerState = .unknown
+    @Published var state: MiBandConnectionState = .idle
+    @Published var candidates: [DiscoveredBand] = []
+    @Published var connectedName: String = ""
+    @Published var standardBatteryLevel: Int?
+    @Published var encryptedBatteryLevel: Int?
+    @Published var deviceInfo: MiBandDeviceInfo?
+    @Published var installedApps: [MiBandRpkApp] = []
+    @Published var identityMode: MiBandDeviceIdentityMode = .ios
+    @Published var lastEvent: String = ""
+
+    private var central: CBCentralManager!
+    private var peripheralsById: [UUID: CBPeripheral] = [:]
+    private var activePeripheral: CBPeripheral?
+    private var rxChar: CBCharacteristic?
+    private var txChar: CBCharacteristic?
+
+    private var authKey: Data?
+    private var appNonce: Data?
+    private var sessionKeys: MiBandSessionKeys?
+    private var txSeq: UInt8 = 0
+    private let decoder = MiBandV2StreamDecoder()
+    private var scanStopTask: Task<Void, Never>?
+
+    override init() {
+        super.init()
+        central = CBCentralManager(delegate: self, queue: .main)
+    }
+
+    var bluetoothStatusText: String {
+        switch bluetoothState {
+        case .poweredOn: return "藍牙已開啟"
+        case .poweredOff: return "藍牙未開啟，請到系統設定開啟"
+        case .unauthorized: return "未授予藍牙權限，請至設定開啟"
+        case .unsupported: return "裝置不支援低功耗藍牙"
+        case .resetting: return "藍牙重置中…"
+        default: return "藍牙狀態檢查中…"
+        }
+    }
+
+    func refreshCandidates() {
+        guard central.state == .poweredOn else {
+            lastEvent = bluetoothStatusText
+            return
+        }
+        peripheralsById.removeAll()
+        var found: [DiscoveredBand] = []
+        let connected = central.retrieveConnectedPeripherals(withServices: [
+            Self.serviceFE95,
+            Self.serviceBattery,
+            Self.serviceDeviceInfo
+        ])
+        for peripheral in connected {
+            peripheralsById[peripheral.identifier] = peripheral
+            found.append(
+                DiscoveredBand(
+                    id: peripheral.identifier,
+                    name: peripheral.name ?? "未命名 BLE 裝置",
+                    isSystemConnected: true
+                )
+            )
+        }
+        candidates = sortCandidates(found)
+        log("系統已連線 BLE 裝置：\(candidates.count) 個")
+
+        if candidates.isEmpty {
+            state = .scanning
+            central.scanForPeripherals(withServices: [Self.serviceFE95], options: nil)
+            scanStopTask?.cancel()
+            scanStopTask = Task {
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                if !Task.isCancelled {
+                    self.central.stopScan()
+                    if self.state == .scanning {
+                        self.state = .idle
+                        self.log("掃描結束，共找到 \(self.candidates.count) 個裝置")
+                    }
+                }
+            }
+        }
+    }
+
+    func connectAndProbe(authKeyHex: String, peripheralId: UUID? = nil) {
+        guard central.state == .poweredOn else {
+            state = .failed(bluetoothStatusText)
+            return
+        }
+        guard let parsedKey = MiBandCrypto.parseAuthKey(authKeyHex) else {
+            state = .failed("AuthKey 格式錯誤，需為 32 位十六進位字元")
+            return
+        }
+
+        authKey = parsedKey
+        resetSessionData()
+
+        if let peripheralId, let target = peripheralsById[peripheralId] {
+            startConnecting(target)
+            return
+        }
+
+        // 若未指定裝置，先抓系統已連線的 FE95 周邊
+        let connected = central.retrieveConnectedPeripherals(withServices: [Self.serviceFE95])
+        if let preferred = pickPreferredPeripheral(connected) {
+            peripheralsById[preferred.identifier] = preferred
+            candidates = sortCandidates(
+                connected.map {
+                    DiscoveredBand(id: $0.identifier, name: $0.name ?? "小米手環", isSystemConnected: true)
+                }
+            )
+            startConnecting(preferred)
+            return
+        }
+
+        // 系統未回傳 FE95 時，嘗試用電池服務再找一次並列出候選
+        let fallback = central.retrieveConnectedPeripherals(withServices: [Self.serviceBattery])
+        if let preferred = pickPreferredPeripheral(fallback) {
+            peripheralsById[preferred.identifier] = preferred
+            candidates = sortCandidates(
+                fallback.map {
+                    DiscoveredBand(id: $0.identifier, name: $0.name ?? "BLE 裝置", isSystemConnected: true)
+                }
+            )
+            startConnecting(preferred)
+            return
+        }
+
+        state = .failed("找不到已連線的小米手環（請確認手環已在系統藍牙連線）")
+        log("retrieveConnectedPeripherals 未找到手環")
+    }
+
+    func disconnect() {
+        scanStopTask?.cancel()
+        central.stopScan()
+        if let peripheral = activePeripheral {
+            if let rxChar, rxChar.isNotifying {
+                peripheral.setNotifyValue(false, for: rxChar)
+            }
+            central.cancelPeripheralConnection(peripheral)
+        }
+        activePeripheral = nil
+        rxChar = nil
+        txChar = nil
+        sessionKeys = nil
+        appNonce = nil
+        decoder.reset()
+        state = .idle
+        log("已斷開手環 BLE 連線")
+    }
+
+    func refreshDeviceData() {
+        guard state == .authenticated else { return }
+        sendEncryptedCommand(MiBandProtocol.encodeBatteryRequest(), label: "2/1 讀取電量")
+        sendEncryptedCommand(MiBandProtocol.encodeDeviceInfoRequest(), label: "2/2 讀取裝置資訊")
+        sendEncryptedCommand(MiBandProtocol.encodeRpkListRequest(), label: "20/0 讀取 RPK 清單")
+    }
+
+    // MARK: - Connection & Handshake Flow
+
+    private func startConnecting(_ peripheral: CBPeripheral) {
+        scanStopTask?.cancel()
+        central.stopScan()
+        if let old = activePeripheral, old.identifier != peripheral.identifier {
+            central.cancelPeripheralConnection(old)
+        }
+        activePeripheral = peripheral
+        peripheral.delegate = self
+        connectedName = peripheral.name ?? "小米手環"
+        state = .connecting
+        log("開始連線 \(connectedName)（Key: \(authKey.map(MiBandCrypto.redactedKey) ?? "無")，身份: \(identityMode.label)）")
+        central.connect(peripheral, options: nil)
+    }
+
+    private func resetSessionData() {
+        standardBatteryLevel = nil
+        encryptedBatteryLevel = nil
+        deviceInfo = nil
+        installedApps = []
+        rxChar = nil
+        txChar = nil
+        sessionKeys = nil
+        appNonce = nil
+        txSeq = 0
+        decoder.reset()
+    }
+
+    private func nextSeq() -> UInt8 {
+        let current = txSeq
+        txSeq &+= 1
+        return current
+    }
+
+    private func writeFrame(_ frame: Data, label: String) {
+        guard let peripheral = activePeripheral, let txChar else {
+            log("寫入略過（缺少 TX 特徵）：\(label)")
+            return
+        }
+        let mtu = max(20, peripheral.maximumWriteValueLength(for: .withoutResponse))
+        var offset = 0
+        while offset < frame.count {
+            let end = min(frame.count, offset + mtu)
+            let chunk = frame.subdata(in: offset..<end)
+            peripheral.writeValue(chunk, for: txChar, type: .withoutResponse)
+            offset = end
+        }
+        log("→ \(label)（\(frame.count)B）")
+    }
+
+    private func sendPlainCommand(_ command: Data, label: String) {
+        do {
+            let frame = try MiBandV2Framing.encodeDataFrame(
+                seq: nextSeq(),
+                channel: .protobuf,
+                body: command,
+                keys: nil,
+                encrypted: false
+            )
+            writeFrame(frame, label: label)
+        } catch {
+            fail("封裝明文指令失敗：\(error.localizedDescription)")
+        }
+    }
+
+    private func sendEncryptedCommand(_ command: Data, label: String) {
+        do {
+            let frame = try MiBandV2Framing.encodeDataFrame(
+                seq: nextSeq(),
+                channel: .protobuf,
+                body: command,
+                keys: sessionKeys,
+                encrypted: true
+            )
+            writeFrame(frame, label: label)
+        } catch {
+            fail("封裝加密指令失敗：\(error.localizedDescription)")
+        }
+    }
+
+    private func handleFrame(_ frame: MiBandV2Frame) {
+        switch frame.type {
+        case .ack:
+            return
+        case .nack:
+            log("← 收到 NACK seq=\(frame.seq)")
+            return
+        case .sessionConfig:
+            log("← 收到 SessionConfig 回應（\(frame.payload.count)B）")
+            if state == .sessionConfig {
+                startAuthStep1()
+            }
+        case .data:
+            // 收到每個 Data 封包都回覆 ACK
+            let ack = MiBandV2Framing.encodeAck(seq: frame.seq)
+            writeFrame(ack, label: "ACK(\(frame.seq))")
+
+            guard let channel = frame.channel,
+                  let opcode = frame.dataOpcode,
+                  let rawBody = frame.dataBody
+            else { return }
+
+            guard channel == MiBandV2Channel.protobuf.rawValue else {
+                log("← 非 Protobuf 通道 ch=\(channel) len=\(rawBody.count)")
+                return
+            }
+
+            let commandBytes: Data
+            if opcode == MiBandV2DataOpcode.encrypted.rawValue {
+                guard let keys = sessionKeys else {
+                    log("← 收到加密封包但尚未完成金鑰派生")
+                    return
+                }
+                do {
+                    commandBytes = try MiBandCrypto.aes128CTRCrypt(
+                        key: keys.decryptionKey,
+                        iv: keys.decryptionKey,
+                        data: rawBody
+                    )
+                } catch {
+                    log("← 解密失敗：\(error.localizedDescription)")
+                    return
+                }
+            } else {
+                commandBytes = rawBody
+            }
+
+            let cmd = MiBandProtocol.decodeCommand(commandBytes)
+            handleCommand(cmd)
+        }
+    }
+
+    private func startAuthStep1() {
+        do {
+            let nonce = try MiBandCrypto.randomBytes(count: 16)
+            appNonce = nonce
+            state = .authenticating
+            let cmd = MiBandProtocol.encodeAuthStep1(appNonce: nonce)
+            sendPlainCommand(cmd, label: "Auth Step1 (1/26)")
+        } catch {
+            fail("產生隨機數失敗：\(error.localizedDescription)")
+        }
+    }
+
+    private func handleCommand(_ cmd: MiBandCommand) {
+        let subText = cmd.subtype.map(String.init) ?? "-"
+        log("← Cmd \(cmd.type)/\(subText) status=\(cmd.status.map(String.init) ?? "-")")
+
+        switch (cmd.type, cmd.subtype) {
+        case (MiBandProtocol.cmdAuth, MiBandProtocol.authSubtypeNonce):
+            handleAuthStep2(cmd)
+
+        case (MiBandProtocol.cmdAuth, MiBandProtocol.authSubtypeConfirm):
+            if let status = cmd.status, status != 0 {
+                fail("手環拒絕認證（status=\(status)）")
+                return
+            }
+            state = .authenticated
+            log("✓ 加密握手完成！開始查詢電量、裝置資訊與 RPK 清單")
+            refreshDeviceData()
+
+        case (MiBandProtocol.cmdSystem, MiBandProtocol.sysSubtypeBattery):
+            if let sys = cmd.systemBytes, let bat = MiBandProtocol.decodeBattery(sys) {
+                encryptedBatteryLevel = bat.level
+                log("✓ 加密電量：\(bat.level.map { "\($0)%" } ?? "未知")（狀態 \(bat.state.map(String.init) ?? "-")）")
+            }
+
+        case (MiBandProtocol.cmdSystem, MiBandProtocol.sysSubtypeDeviceInfo):
+            if let sys = cmd.systemBytes, let info = MiBandProtocol.decodeDeviceInfo(sys) {
+                deviceInfo = info
+                log("✓ 裝置資訊：model=\(info.model) fw=\(info.firmware) sn=\(info.serialNumber)")
+            }
+
+        case (MiBandProtocol.cmdRpk, MiBandProtocol.rpkSubtypeList):
+            if let rpk = cmd.rpkBytes {
+                let apps = MiBandProtocol.decodeRpkList(rpk)
+                installedApps = apps
+                log("✓ 已安裝快應用：共 \(apps.count) 個")
+            }
+
+        case (MiBandProtocol.cmdRpk, MiBandProtocol.rpkSubtypeLaunched):
+            if let rpk = cmd.rpkBytes, let app = MiBandProtocol.decodeRpkLaunched(rpk) {
+                log("← 手環快應用詢問連線狀態：\(app.packageName)")
+                sendEncryptedCommand(MiBandProtocol.encodeRpkSyncStatus(app, connected: true), label: "20/7 回覆已連線")
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func handleAuthStep2(_ cmd: MiBandCommand) {
+        guard let authBytes = cmd.authBytes,
+              let (deviceNonce, deviceHMAC) = MiBandProtocol.decodeAuthDeviceVerify(authBytes),
+              let authKey,
+              let appNonce
+        else {
+            fail("Auth Step2 封包解析失敗")
+            return
+        }
+
+        do {
+            let keys = try MiBandCrypto.deriveSessionKeys(
+                authKey: authKey,
+                appNonce: appNonce,
+                deviceNonce: deviceNonce
+            )
+
+            // 驗證手環 HMAC = HMAC-SHA256(decryptionKey, deviceNonce || appNonce)
+            var watchMsg = Data(capacity: deviceNonce.count + appNonce.count)
+            watchMsg.append(deviceNonce)
+            watchMsg.append(appNonce)
+            let expectedHMAC = MiBandCrypto.hmacSHA256(key: keys.decryptionKey, message: watchMsg)
+
+            guard expectedHMAC == deviceHMAC else {
+                fail("AuthKey 不符（手環 HMAC 驗證失敗），請確認是否為目前配對的金鑰")
+                disconnectKeepingFailure()
+                return
+            }
+
+            sessionKeys = keys
+
+            // 手機認證證明 = HMAC-SHA256(encryptionKey, appNonce || deviceNonce)
+            var phoneMsg = Data(capacity: appNonce.count + deviceNonce.count)
+            phoneMsg.append(appNonce)
+            phoneMsg.append(deviceNonce)
+            let encryptedNonces = MiBandCrypto.hmacSHA256(key: keys.encryptionKey, message: phoneMsg)
+
+            // AES-128-CCM 加密 CompanionDevice
+            let companion = MiBandProtocol.encodeCompanionDevice(deviceType: identityMode)
+            let nonce12 = keys.ccmNonce(base4: keys.encryptionNonce, counter: 0)
+            let encryptedInfo = try MiBandCrypto.aes128CCMEncrypt(
+                key: keys.encryptionKey,
+                nonce12: nonce12,
+                plaintext: companion,
+                tagLength: 4
+            )
+
+            let confirmCmd = MiBandProtocol.encodeAuthStep2Confirm(
+                encryptedNonces: encryptedNonces,
+                encryptedDeviceInfo: encryptedInfo
+            )
+            sendPlainCommand(confirmCmd, label: "Auth Step3 Confirm (1/27)")
+        } catch {
+            fail("Auth Step3 加密失敗：\(error.localizedDescription)")
+        }
+    }
+
+    private func disconnectKeepingFailure() {
+        if let peripheral = activePeripheral {
+            if let rxChar, rxChar.isNotifying {
+                peripheral.setNotifyValue(false, for: rxChar)
+            }
+            central.cancelPeripheralConnection(peripheral)
+        }
+        activePeripheral = nil
+        rxChar = nil
+        txChar = nil
+    }
+
+    private func fail(_ reason: String) {
+        state = .failed(reason)
+        log("✗ \(reason)")
+    }
+
+    private func log(_ message: String) {
+        lastEvent = message
+        DebugLog.shared.add("[BLE] \(message)")
+    }
+
+    private func sortCandidates(_ list: [DiscoveredBand]) -> [DiscoveredBand] {
+        list.sorted { lhs, rhs in
+            bandPriority(lhs.name) < bandPriority(rhs.name)
+        }
+    }
+
+    private func pickPreferredPeripheral(_ list: [CBPeripheral]) -> CBPeripheral? {
+        list.sorted { bandPriority($0.name ?? "") < bandPriority($1.name ?? "") }.first
+    }
+
+    private func bandPriority(_ name: String) -> Int {
+        let lower = name.lowercased()
+        if lower.contains("band 11") || lower.contains("手环 11") || lower.contains("手環 11") { return 0 }
+        if lower.contains("band") || lower.contains("xiaomi") || lower.contains("mi ") || lower.contains("手環") || lower.contains("手环") { return 1 }
+        return 2
+    }
+
+    // MARK: - CBCentralManagerDelegate
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        bluetoothState = central.state
+        if central.state == .poweredOn {
+            refreshCandidates()
+        }
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        peripheralsById[peripheral.identifier] = peripheral
+        if !candidates.contains(where: { $0.id == peripheral.identifier }) {
+            let item = DiscoveredBand(
+                id: peripheral.identifier,
+                name: peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? "未知 FE95 裝置",
+                isSystemConnected: false
+            )
+            candidates = sortCandidates(candidates + [item])
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        state = .discovering
+        log("已連上 \(peripheral.name ?? "手環")，探索 FE95 與標準電池服務…")
+        peripheral.discoverServices([Self.serviceFE95, Self.serviceBattery])
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        fail("無法連線手環：\(error?.localizedDescription ?? "未知錯誤")")
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        if case .failed = state { return }
+        if let error {
+            log("手環已斷線：\(error.localizedDescription)")
+        } else {
+            log("手環已斷線")
+        }
+        state = .idle
+    }
+
+    // MARK: - CBPeripheralDelegate
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        if let error {
+            fail("探索服務失敗：\(error.localizedDescription)")
+            return
+        }
+        guard let services = peripheral.services, !services.isEmpty else {
+            fail("找不到藍牙服務")
+            return
+        }
+
+        var foundFE95 = false
+        for service in services {
+            if service.uuid == Self.serviceFE95 {
+                foundFE95 = true
+                peripheral.discoverCharacteristics([Self.charV2RX, Self.charV2TX], for: service)
+            } else if service.uuid == Self.serviceBattery {
+                peripheral.discoverCharacteristics([Self.charStdBattery], for: service)
+            }
+        }
+        if !foundFE95 {
+            fail("手環未提供 FE95 服務")
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        if let error {
+            fail("探索特徵失敗：\(error.localizedDescription)")
+            return
+        }
+        guard let characteristics = service.characteristics else { return }
+
+        for char in characteristics {
+            if char.uuid == Self.charStdBattery {
+                peripheral.readValue(for: char)
+            } else if char.uuid == Self.charV2RX {
+                rxChar = char
+            } else if char.uuid == Self.charV2TX {
+                txChar = char
+            }
+        }
+
+        if service.uuid == Self.serviceFE95 {
+            guard let rxChar, txChar != nil else {
+                fail("找不到 BLE V2 特徵（005E / 005F）")
+                return
+            }
+            log("已找到 005E / 005F，訂閱通知中…")
+            peripheral.setNotifyValue(true, for: rxChar)
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        if let error {
+            fail("訂閱 005E 通知失敗：\(error.localizedDescription)")
+            return
+        }
+        guard characteristic.uuid == Self.charV2RX, characteristic.isNotifying else { return }
+        state = .sessionConfig
+        let configFrame = MiBandV2Framing.encodeSessionConfigStart(seq: nextSeq())
+        writeFrame(configFrame, label: "SessionConfig START")
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        if let error {
+            log("讀取特徵失敗：\(error.localizedDescription)")
+            return
+        }
+        guard let data = characteristic.value else { return }
+
+        if characteristic.uuid == Self.charStdBattery, let first = data.first {
+            standardBatteryLevel = Int(first)
+            log("標準電池服務電量：\(first)%")
+            return
+        }
+
+        if characteristic.uuid == Self.charV2RX {
+            let frames = decoder.feed(data)
+            for frame in frames {
+                handleFrame(frame)
+            }
+        }
+    }
+}

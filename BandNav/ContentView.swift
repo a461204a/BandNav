@@ -5,6 +5,7 @@ struct RootView: View {
     var body: some View {
         TabView {
             NavigationTab().tabItem { Label("導航", systemImage: "figure.walk") }
+            BandTab().tabItem { Label("手環", systemImage: "applewatch.radiowaves.left.and.right") }
             SettingsTab().tabItem { Label("設定", systemImage: "gearshape") }
             DebugTab().tabItem { Label("除錯", systemImage: "ladybug") }
         }
