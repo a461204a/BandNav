@@ -49,6 +49,8 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     static let charV2TX = CBUUID(string: "005F")
     static let charStdBattery = CBUUID(string: "2A19")
 
+    static let bandAppPackageName = "com.dadi.bandnav"
+
     @Published var bluetoothState: CBManagerState = .unknown
     @Published var state: MiBandConnectionState = .idle
     @Published var candidates: [DiscoveredBand] = []
@@ -59,6 +61,7 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     @Published var installedApps: [MiBandRpkApp] = []
     @Published var identityMode: MiBandDeviceIdentityMode = .ios
     @Published var lastEvent: String = ""
+    @Published var lastAckSummary: String = ""
 
     private var central: CBCentralManager!
     private var peripheralsById: [UUID: CBPeripheral] = [:]
@@ -70,8 +73,14 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
     private var appNonce: Data?
     private var sessionKeys: MiBandSessionKeys?
     private var txSeq: UInt8 = 0
+    private var navSeq: Int = 0
+    private var lastNavSendDate: Date?
     private let decoder = MiBandV2StreamDecoder()
     private var scanStopTask: Task<Void, Never>?
+
+    var installedBandNavApp: MiBandRpkApp? {
+        installedApps.first { $0.packageName == Self.bandAppPackageName }
+    }
 
     override init() {
         super.init()
@@ -203,6 +212,64 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
         sendEncryptedCommand(MiBandProtocol.encodeBatteryRequest(), label: "2/1 讀取電量")
         sendEncryptedCommand(MiBandProtocol.encodeDeviceInfoRequest(), label: "2/2 讀取裝置資訊")
         sendEncryptedCommand(MiBandProtocol.encodeRpkListRequest(), label: "20/0 讀取 RPK 清單")
+    }
+
+    func launchBandNavApp() {
+        guard state == .authenticated else { return }
+        let app = installedBandNavApp ?? MiBandRpkApp(packageName: Self.bandAppPackageName, fingerprint: Data(), name: "手環導航")
+        sendEncryptedCommand(
+            MiBandProtocol.encodeRpkLaunch(app, uri: "hap://app/\(app.packageName)/pages/index"),
+            label: "20/4 喚醒手環導航頁"
+        )
+    }
+
+    func sendNavigationFrame(
+        dir: String,
+        title: String,
+        dist: String,
+        road: String,
+        sum: String = "",
+        vib: Int = 0
+    ) {
+        guard state == .authenticated else { return }
+        let app = installedBandNavApp ?? MiBandRpkApp(packageName: Self.bandAppPackageName, fingerprint: Data(), name: "手環導航")
+        navSeq += 1
+        let payloadObj: [String: Any] = [
+            "type": "nav",
+            "seq": navSeq,
+            "dir": dir,
+            "title": title,
+            "dist": dist,
+            "road": road,
+            "sum": sum,
+            "vib": vib
+        ]
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: payloadObj, options: []) else {
+            log("導航 JSON 編碼失敗")
+            return
+        }
+        lastNavSendDate = Date()
+        sendEncryptedCommand(
+            MiBandProtocol.encodeRpkSyncStatus(app, connected: true),
+            label: "20/7 確認通道連線"
+        )
+        sendEncryptedCommand(
+            MiBandProtocol.encodeRpkMessage(app, payload: jsonData),
+            label: "20/8 推送幀 #\(navSeq) (\(dir) \(dist))"
+        )
+    }
+
+    func sendNavigationStop() {
+        guard state == .authenticated else { return }
+        let app = installedBandNavApp ?? MiBandRpkApp(packageName: Self.bandAppPackageName, fingerprint: Data(), name: "手環導航")
+        navSeq += 1
+        let payloadObj: [String: Any] = ["type": "stop", "seq": navSeq]
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: payloadObj, options: []) else { return }
+        lastNavSendDate = Date()
+        sendEncryptedCommand(
+            MiBandProtocol.encodeRpkMessage(app, payload: jsonData),
+            label: "20/8 推送結束導航"
+        )
     }
 
     // MARK: - Connection & Handshake Flow
@@ -390,6 +457,21 @@ final class MiBandBLEClient: NSObject, ObservableObject, CBCentralManagerDelegat
             if let rpk = cmd.rpkBytes, let app = MiBandProtocol.decodeRpkLaunched(rpk) {
                 log("← 手環快應用詢問連線狀態：\(app.packageName)")
                 sendEncryptedCommand(MiBandProtocol.encodeRpkSyncStatus(app, connected: true), label: "20/7 回覆已連線")
+            }
+
+        case (MiBandProtocol.cmdRpk, MiBandProtocol.rpkSubtypeWearMessage):
+            if let rpk = cmd.rpkBytes {
+                let (app, payload) = MiBandProtocol.decodeRpkMessage(rpk)
+                let text = String(data: payload, encoding: .utf8) ?? "\(payload.count)B"
+                let rttText: String
+                if let sent = lastNavSendDate {
+                    let ms = Int(Date().timeIntervalSince(sent) * 1000)
+                    rttText = "（延遲 \(ms)ms）"
+                } else {
+                    rttText = ""
+                }
+                lastAckSummary = "\(text)\(rttText)"
+                log("✓ 收到手環回執 [\(app?.packageName ?? "rpk")]：\(text)\(rttText)")
             }
 
         default:

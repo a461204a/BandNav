@@ -178,9 +178,93 @@ struct BandTab: View {
                             }
                         }
                     }
+
+                    if ble.state == .authenticated {
+                        Section("5. 階段 B1：手環大箭頭推送測試") {
+                            if let app = ble.installedBandNavApp {
+                                Label("已偵測到快應用：\(app.name)（\(app.packageName)）", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            } else {
+                                Text("尚未在清單中偵測到 com.dadi.bandnav，請先用 AstroBox 安裝 debug.rpk 後按「重新讀取」。")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+
+                            if !ble.lastAckSummary.isEmpty {
+                                Text("手環回執：\(ble.lastAckSummary)")
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.blue)
+                            }
+
+                            Button {
+                                ble.launchBandNavApp()
+                            } label: {
+                                Label("自動喚醒手環導航頁 (20/4)", systemImage: "arrow.up.forward.app")
+                            }
+
+                            Button {
+                                ble.sendNavigationFrame(
+                                    dir: "right",
+                                    title: "右轉",
+                                    dist: "50m",
+                                    road: "中山北路三段",
+                                    sum: "剩 420m · 5分",
+                                    vib: 1
+                                )
+                            } label: {
+                                Label("推送：右轉 50m（大箭頭＋短震）", systemImage: "arrow.turn.up.right")
+                            }
+
+                            Button {
+                                ble.sendNavigationFrame(
+                                    dir: "left",
+                                    title: "左轉",
+                                    dist: "120m",
+                                    road: "市民大道四段",
+                                    sum: "剩 300m · 4分",
+                                    vib: 0
+                                )
+                            } label: {
+                                Label("推送：左轉 120m（大箭頭）", systemImage: "arrow.turn.up.left")
+                            }
+
+                            Button {
+                                ble.sendNavigationFrame(
+                                    dir: "uturn",
+                                    title: "現在迴轉",
+                                    dist: "10m",
+                                    road: "前方路口迴轉",
+                                    sum: "剩 180m · 2分",
+                                    vib: 2
+                                )
+                            } label: {
+                                Label("推送：現在迴轉（長震）", systemImage: "arrow.uturn.left")
+                            }
+
+                            Button {
+                                ble.sendNavigationFrame(
+                                    dir: "arrive",
+                                    title: "已抵達",
+                                    dist: "",
+                                    road: "台北車站",
+                                    sum: "",
+                                    vib: 2
+                                )
+                            } label: {
+                                Label("推送：已抵達目的地", systemImage: "flag.checkered")
+                            }
+
+                            Button(role: .destructive) {
+                                ble.sendNavigationStop()
+                            } label: {
+                                Label("推送：結束導航", systemImage: "stop.circle")
+                            }
+                        }
+                    }
                 }
             }
-            .navigationTitle("手環直連 (B0)")
+            .navigationTitle("手環直連 (B0/B1)")
             .onAppear {
                 loadSavedKey()
                 ble.refreshCandidates()

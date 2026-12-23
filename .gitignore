@@ -13,3 +13,9 @@ BandNav.xcodeproj/
 
 # macOS
 .DS_Store
+
+# Vela QuickApp (band-app)
+band-app/node_modules/
+band-app/dist/
+band-app/build/
+.temp_band-app/
