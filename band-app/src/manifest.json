@@ -1,8 +1,8 @@
 {
   "package": "com.dadi.bandnav",
   "name": "手環導航",
-  "versionName": "0.3.1",
-  "versionCode": 5,
+  "versionName": "0.3.2",
+  "versionCode": 6,
   "icon": "/common/logo.png",
   "minPlatformVersion": 1070,
   "deviceTypeList": [

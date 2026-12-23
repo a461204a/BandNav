@@ -18,13 +18,15 @@
 
     <!-- 模式二：街道迷你地圖＋底部浮動轉彎卡（階段 C） -->
     <stack class="map-page" if="{{ isMapMode }}" onclick="onTapSwitch">
-      <image
-        class="map-img"
-        if="{{ hasMapImage }}"
-        src="{{ mapSrc }}"
-        alt="blank"
-        onerror="onMapError"
-      ></image>
+      <div class="map-bg">
+        <image
+          class="map-img"
+          if="{{ hasMapImage }}"
+          src="{{ mapSrc }}"
+          alt="blank"
+          onerror="onMapError"
+        ></image>
+      </div>
 
       <div class="map-placeholder" if="{{ !hasMapImage }}">
         <text class="placeholder-title">地圖載入中</text>
@@ -302,6 +304,13 @@ export default {
   width: 212px;
   height: 520px;
   background-color: #0d1624;
+}
+
+.map-bg {
+  width: 212px;
+  height: 520px;
+  top: 0px;
+  left: 0px;
 }
 
 .map-img {
