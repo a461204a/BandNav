@@ -88,6 +88,11 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
     private var lastBandMeters: Int?
     private var lastBandPushDate: Date = .distantPast
 
+    private var lastMapRenderDate: Date = .distantPast
+    private var lastMapCoordinate: CLLocationCoordinate2D?
+    private var lastMapHeading: CLLocationDirection?
+    private var mapRenderTask: Task<Void, Never>?
+
     private let thresholds: [(tag: String, distance: CLLocationDistance, key: String)] = [
         ("turn", 12, "remindTurn"),
         ("50", 50, "remind50"),
@@ -102,6 +107,15 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         manager.activityType = .fitness
         authorization = manager.authorizationStatus
         speech.delegate = self
+
+        MiBandBLEClient.shared.onBandViewModeChanged = { [weak self] mode in
+            guard let self, mode == "map", self.isNavigating else { return }
+            self.triggerImmediateMapPush()
+        }
+        MiBandBLEClient.shared.onNavigationReady = { [weak self] in
+            guard let self, self.isNavigating, MiBandBLEClient.shared.bandViewMode == "map" else { return }
+            self.triggerImmediateMapPush()
+        }
     }
 
     func requestLocationPermission() {
@@ -220,6 +234,12 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
                 isTurn: alertResult.isTurn,
                 force: alertResult.triggered
             )
+            pushMapSnapshotIfNeeded(
+                location: location,
+                progress: progress.distanceAlongRoute,
+                next: next,
+                force: false
+            )
         }
     }
 
@@ -308,6 +328,7 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
             lastBandManeuverIndex = firstManeuver?.index
             lastBandMeters = Int(max(0, initialDist).rounded())
             lastBandPushDate = Date()
+            MiBandBLEClient.shared.bandViewMode = (bandMiniMapEnabled && bandDefaultViewMode == "map") ? "map" : "arrow"
             MiBandBLEClient.shared.startNavigationSession(
                 autoLaunch: bandAutoLaunchEnabled,
                 initialPayload: initialPayload
@@ -332,6 +353,103 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         DebugLog.shared.add("停止導航")
     }
 
+    func triggerImmediateMapPush() {
+        guard isNavigating, currentDeliveryMode != .notificationOnly, bandMiniMapEnabled else { return }
+        let coord: CLLocationCoordinate2D
+        let location: CLLocation
+        if let currentLocation {
+            coord = currentLocation.coordinate
+            location = currentLocation
+        } else if let first = engine.coordinates.first {
+            coord = first
+            location = CLLocation(latitude: first.latitude, longitude: first.longitude)
+        } else {
+            return
+        }
+        let prog = engine.progress(for: coord, hintDistance: hasValidProgress ? lastProgress : nil)
+        let next = engine.nextManeuver(after: prog.distanceAlongRoute)
+        pushMapSnapshotIfNeeded(location: location, progress: prog.distanceAlongRoute, next: next, force: true)
+    }
+
+    private func pushMapSnapshotIfNeeded(
+        location: CLLocation,
+        progress: CLLocationDistance,
+        next: Maneuver?,
+        force: Bool
+    ) {
+        guard isNavigating,
+              currentDeliveryMode != .notificationOnly,
+              bandMiniMapEnabled,
+              MiBandBLEClient.shared.isReadyForBandNavigation,
+              MiBandBLEClient.shared.bandViewMode == "map"
+        else { return }
+
+        let now = Date()
+        let heading = resolvedHeading(for: location, progress: progress)
+
+        if !force {
+            guard !MiBandBLEClient.shared.isSendingMapImage else { return }
+            guard now.timeIntervalSince(lastMapRenderDate) >= 4.5 else { return }
+
+            let movedEnough: Bool
+            if let prev = lastMapCoordinate {
+                let prevLoc = CLLocation(latitude: prev.latitude, longitude: prev.longitude)
+                movedEnough = location.distance(from: prevLoc) >= 8
+            } else {
+                movedEnough = true
+            }
+
+            let turnedEnough: Bool
+            if let prevHeading = lastMapHeading {
+                let diff = abs(heading - prevHeading).truncatingRemainder(dividingBy: 360)
+                let shortest = diff > 180 ? 360 - diff : diff
+                turnedEnough = shortest >= 25
+            } else {
+                turnedEnough = true
+            }
+
+            guard movedEnough || turnedEnough else { return }
+        }
+
+        lastMapRenderDate = now
+        lastMapCoordinate = location.coordinate
+        lastMapHeading = heading
+
+        let input = BandMapRenderInput(
+            userCoordinate: location.coordinate,
+            headingDegrees: heading,
+            routeCoordinates: engine.coordinates,
+            walkedIndex: engine.walkedIndex(at: progress),
+            nextManeuverCoordinate: next?.coordinate,
+            destinationCoordinate: destination?.placemark.coordinate ?? engine.coordinates.last,
+            style: bandMapStyle
+        )
+
+        mapRenderTask?.cancel()
+        mapRenderTask = Task { @MainActor [weak self] in
+            let output = await BandMapRenderer.shared.render(input: input)
+            guard !Task.isCancelled,
+                  let self,
+                  self.isNavigating,
+                  let output,
+                  MiBandBLEClient.shared.isReadyForBandNavigation,
+                  MiBandBLEClient.shared.bandViewMode == "map"
+            else { return }
+
+            MiBandBLEClient.shared.sendMapImage(output.jpegData, ext: "jpg", autoSwitchToMap: false)
+        }
+    }
+
+    private func resolvedHeading(for location: CLLocation, progress: CLLocationDistance) -> CLLocationDirection {
+        if let tangent = engine.routeBearing(at: progress, lookahead: 22) {
+            return tangent
+        }
+        if location.course >= 0 && location.speed >= 0.6 {
+            return location.course
+        }
+        return lastMapHeading ?? 0
+    }
+
     private var currentDeliveryMode: NavigationDeliveryMode {
         let raw = UserDefaults.standard.string(forKey: "deliveryMode") ?? NavigationDeliveryMode.bandDirect.rawValue
         return NavigationDeliveryMode(rawValue: raw) ?? .bandDirect
@@ -344,6 +462,20 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
 
     private var bandKeepScreenOnEnabled: Bool {
         UserDefaults.standard.bool(forKey: "bandKeepScreenOn")
+    }
+
+    private var bandMiniMapEnabled: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: "bandMiniMapEnabled") == nil || defaults.bool(forKey: "bandMiniMapEnabled")
+    }
+
+    private var bandDefaultViewMode: String {
+        UserDefaults.standard.string(forKey: "bandDefaultViewMode") ?? "arrow"
+    }
+
+    private var bandMapStyle: BandMapStyle {
+        let raw = UserDefaults.standard.string(forKey: "bandMapStyle") ?? BandMapStyle.voyagerLight.rawValue
+        return BandMapStyle(rawValue: raw) ?? .voyagerLight
     }
 
     private func shouldSendSystemNotification() -> Bool {
@@ -359,6 +491,11 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
         lastBandManeuverIndex = nil
         lastBandMeters = nil
         lastBandPushDate = .distantPast
+        lastMapRenderDate = .distantPast
+        lastMapCoordinate = nil
+        lastMapHeading = nil
+        mapRenderTask?.cancel()
+        mapRenderTask = nil
     }
 
     private func install(_ route: MKRoute) {
@@ -574,6 +711,9 @@ final class NavigationModel: NSObject, ObservableObject, CLLocationManagerDelega
                         let dist = next?.distanceAlongRoute ?? newRoute.distance
                         let payload = self.makeBandPayload(for: next, distance: dist, isTurn: false, vib: 2)
                         let pushed = MiBandBLEClient.shared.pushNavigationPayload(payload)
+                        if pushed && MiBandBLEClient.shared.bandViewMode == "map" {
+                            self.triggerImmediateMapPush()
+                        }
                         if !pushed || self.currentDeliveryMode == .both {
                             NotificationManager.shared.sendNow(title: "重新規劃", body: "走錯了，重新算路")
                         }
