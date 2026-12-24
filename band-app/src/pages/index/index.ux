@@ -348,8 +348,8 @@ export default {
 .top-pill-wrap {
   flex-direction: row;
   width: 212px;
-  height: 36px;
-  top: 20px;
+  height: 34px;
+  top: 24px;
   left: 0px;
   justify-content: center;
   align-items: center;
@@ -365,7 +365,7 @@ export default {
 }
 
 .top-pill-text {
-  font-size: 17px;
+  font-size: 16px;
   font-weight: bold;
   color: #e2f1ff;
   text-align: center;
@@ -374,10 +374,10 @@ export default {
 .map-diag {
   flex-direction: column;
   align-items: center;
-  width: 196px;
+  width: 184px;
   height: 46px;
-  top: 60px;
-  left: 8px;
+  top: 62px;
+  left: 14px;
   background-color: rgba(0, 0, 0, 0.72);
   border-radius: 10px;
   padding: 4px;
@@ -393,16 +393,16 @@ export default {
   flex-direction: column;
   justify-content: center;
   align-items: center;
-  width: 196px;
-  height: 154px;
-  top: 342px;
-  left: 8px;
+  width: 184px;
+  height: 146px;
+  top: 326px;
+  left: 14px;
   background-color: rgba(11, 18, 32, 0.92);
-  border-radius: 26px;
+  border-radius: 36px;
   border-width: 2px;
   border-color: #294161;
-  padding-left: 8px;
-  padding-right: 8px;
+  padding-left: 10px;
+  padding-right: 10px;
   padding-top: 8px;
   padding-bottom: 8px;
 }
@@ -412,17 +412,17 @@ export default {
   justify-content: center;
   align-items: center;
   width: 100%;
-  margin-bottom: 4px;
+  margin-bottom: 3px;
 }
 
 .mini-icon {
-  width: 44px;
-  height: 44px;
-  margin-right: 8px;
+  width: 40px;
+  height: 40px;
+  margin-right: 6px;
 }
 
 .card-main {
-  font-size: 34px;
+  font-size: 32px;
   font-weight: bold;
   color: #ffffff;
   lines: 1;
@@ -430,7 +430,7 @@ export default {
 }
 
 .card-sub {
-  font-size: 22px;
+  font-size: 20px;
   font-weight: bold;
   color: #00ff99;
   text-align: center;
@@ -441,7 +441,7 @@ export default {
 }
 
 .card-road {
-  font-size: 18px;
+  font-size: 17px;
   color: #8ce4ff;
   text-align: center;
   width: 100%;
