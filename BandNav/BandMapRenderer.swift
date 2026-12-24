@@ -53,8 +53,8 @@ final class BandMapRenderer {
 
     private let zoom = 17
     private let tileSize: CGFloat = 256
-    private let canvasWidth: CGFloat = 176
-    private let canvasHeight: CGFloat = 384
+    private let canvasWidth: CGFloat = 160
+    private let canvasHeight: CGFloat = 392
     private let maxTargetBytes = 12_500
 
     private let memoryCache = NSCache<NSString, UIImage>()
@@ -138,9 +138,9 @@ final class BandMapRenderer {
             ctx.setFillColor(input.style.backgroundColor.cgColor)
             ctx.fill(CGRect(x: 0, y: 0, width: canvasWidth, height: canvasHeight))
 
-            // 使用者箭頭置於畫面偏中下（避開底部 154px 浮動轉彎卡，保留上方大片前方街景視野）
+            // 使用者箭頭置於畫面中上偏下（避開底部 146px 浮動轉彎卡，保留上方大片前方街景視野）
             let anchorX = canvasWidth * 0.5
-            let anchorY = canvasHeight * 0.50
+            let anchorY = canvasHeight * 0.48
             let headingRad = CGFloat(input.headingDegrees * .pi / 180.0)
 
             // 2. 世界座標（行進方向朝上旋轉）
@@ -221,8 +221,8 @@ final class BandMapRenderer {
             // 6. 螢幕固定座標：繪製使用者方向藍箭頭（永遠指向上方）
             drawUserNavigationArrow(in: ctx, center: CGPoint(x: anchorX, y: anchorY))
 
-            // 7. 右上角迷你指北針（內縮避開手環圓角邊框）
-            drawCompassNorth(in: ctx, center: CGPoint(x: canvasWidth - 26, y: 48), headingRad: headingRad)
+            // 7. 右上角迷你指北針（完整落於手環 212×520 頂部膠囊圓角安全區內）
+            drawCompassNorth(in: ctx, center: CGPoint(x: canvasWidth - 22, y: 68), headingRad: headingRad)
         }
 
         guard let jpegData = compressAdaptiveJPEG(image) else {
@@ -435,7 +435,7 @@ final class BandMapRenderer {
     private func drawCompassNorth(in ctx: CGContext, center: CGPoint, headingRad: CGFloat) {
         ctx.saveGState()
         ctx.setFillColor(UIColor(red: 0.05, green: 0.09, blue: 0.16, alpha: 0.78).cgColor)
-        ctx.fillEllipse(in: CGRect(x: center.x - 12, y: center.y - 12, width: 24, height: 24))
+        ctx.fillEllipse(in: CGRect(x: center.x - 11, y: center.y - 11, width: 22, height: 22))
 
         ctx.translateBy(x: center.x, y: center.y)
         ctx.rotate(by: -headingRad)
